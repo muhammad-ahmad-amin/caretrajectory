@@ -10,3 +10,4 @@ seaborn>=0.12
 pyyaml>=6.0
 joblib>=1.3
 tqdm>=4.66
+psutil>=5.9

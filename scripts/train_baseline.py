@@ -8,18 +8,23 @@ evaluation artifacts and visual reports.
 """
 
 import argparse
+from collections import Counter
 import gc
+import hashlib
+import json
 import logging
 import os
 from pathlib import Path
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
+import warnings
 
 import joblib
 import numpy as np
 import pandas as pd
-import yaml
+import psutil
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 import xgboost as xgb
@@ -35,7 +40,9 @@ from src.evaluation.metrics import (
     plot_precision_recall_curves,
     plot_roc_curves,
     save_metrics_report,
+    select_threshold,
 )
+from src.utils.config import load_config
 
 
 logger = logging.getLogger("CareTrajectory.BaselineTrainer")
@@ -49,6 +56,225 @@ if not logger.handlers:
     handler.setFormatter(formatter)
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
+
+
+EXPECTED_PHYSIONET_COUNTS: Dict[str, int] = {
+    "training_setA": 20336,
+    "training_setB": 20000,
+}
+
+
+def get_process_ram_mb() -> float:
+    """Returns current resident process memory (RSS) in MiB."""
+    return psutil.Process(os.getpid()).memory_info().rss / (1024.0 * 1024.0)
+
+
+def get_git_commit() -> str:
+    """Returns short git commit hash of current workspace, or 'unknown'."""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def compute_feature_config_hash(
+    feat_cfg: Dict[str, Any],
+    id_col: str,
+    time_col: str,
+    target_col: str,
+) -> str:
+    """Computes deterministic SHA-256 hash of feature engineering configuration."""
+    payload = {
+        "features": feat_cfg,
+        "id_column": id_col,
+        "time_column": time_col,
+        "target_column": target_col,
+    }
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_file_fingerprint(all_files: List[Tuple[Path, str]]) -> str:
+    """Computes deterministic SHA-256 over sorted (hospital_source, filename, byte_size)."""
+    entries = sorted(
+        (tag, p.name, p.stat().st_size if p.exists() else -1)
+        for p, tag in all_files
+    )
+    encoded = json.dumps(entries, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def parse_expected_counts(
+    raw_items: Optional[List[str]],
+    config_defaults: Optional[Dict[str, int]] = None,
+) -> Dict[str, int]:
+    """Parses CLI --expected_counts entries like ['training_setA=20336', 'training_setB=20000']."""
+    if not raw_items:
+        return {k: int(v) for k, v in (config_defaults or EXPECTED_PHYSIONET_COUNTS).items()}
+    parsed: Dict[str, int] = {}
+    for item in raw_items:
+        if item.strip().startswith("{"):
+            obj = json.loads(item)
+            for k, v in obj.items():
+                parsed[str(k)] = int(v)
+        elif "=" in item:
+            k, v = item.split("=", 1)
+            parsed[k.strip()] = int(v.strip())
+        else:
+            raise ValueError(
+                f"Invalid --expected_counts entry '{item}'. Expected 'name=count'."
+            )
+    return parsed
+
+
+def build_cache_manifest(
+    all_files: List[Tuple[Path, str]],
+    counts: Dict[str, int],
+    chunk_size: int,
+    seed: int,
+    max_files: Optional[int],
+    feature_config_hash: str,
+    code_version: str,
+    git_commit: str,
+) -> Dict[str, Any]:
+    """Builds compatibility manifest dictionary for checkpoint and master caches."""
+    return {
+        "chunk_size": int(chunk_size),
+        "seed": int(seed),
+        "max_files": int(max_files) if max_files is not None else None,
+        "file_count": int(len(all_files)),
+        "counts_per_hospital": counts,
+        "file_fingerprint": compute_file_fingerprint(all_files),
+        "feature_config_hash": feature_config_hash,
+        "code_version": code_version,
+        "git_commit": git_commit,
+    }
+
+
+def validate_cache_manifest(
+    manifest_path: Path,
+    expected: Dict[str, Any],
+    target_label: str,
+) -> None:
+    """
+    Validates an existing checkpoint or master cache manifest against the current run.
+    Raises a clear ValueError instructing cleanup or --force_recompute on mismatch.
+    """
+    if not manifest_path.exists():
+        raise ValueError(
+            f"{target_label} exists without a manifest ({manifest_path}). "
+            f"Delete {manifest_path.parent} (or the stale cache file) or re-run with --force_recompute."
+        )
+
+    existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+    strict_keys = [
+        "chunk_size",
+        "seed",
+        "max_files",
+        "file_count",
+        "file_fingerprint",
+        "feature_config_hash",
+    ]
+    mismatches = [
+        f"{k}: existing={existing.get(k)!r} vs current={expected.get(k)!r}"
+        for k in strict_keys
+        if existing.get(k) != expected.get(k)
+    ]
+    if mismatches:
+        raise ValueError(
+            f"{target_label} manifest mismatch ({'; '.join(mismatches)}). "
+            f"Delete {manifest_path.parent} (or the stale cache file) or re-run with --force_recompute."
+        )
+
+    if existing.get("git_commit") != expected.get("git_commit"):
+        logger.warning(
+            f"{target_label} was created at git commit {existing.get('git_commit')!r} "
+            f"(current={expected.get('git_commit')!r}); compatible parameters match, resuming."
+        )
+
+
+def resolve_xgb_device(requested_device: Optional[str]) -> str:
+    """
+    Validates requested XGBoost execution device ('cpu' or 'cuda').
+    If 'cuda' is requested but unavailable, logs a warning and falls back to 'cpu'.
+    """
+    device = (requested_device or "cpu").strip().lower()
+    if device == "cpu":
+        return "cpu"
+    if device != "cuda":
+        logger.warning(
+            f"Unknown XGBoost device '{requested_device}'; falling back to 'cpu'."
+        )
+        return "cpu"
+
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            probe = xgb.XGBClassifier(
+                n_estimators=1,
+                max_depth=1,
+                tree_method="hist",
+                device="cuda",
+            )
+            X_probe = np.array([[0.0], [1.0]], dtype=np.float32)
+            y_probe = np.array([0, 1], dtype=np.int32)
+            probe.fit(X_probe, y_probe)
+
+        for w in caught:
+            msg = str(w.message).lower()
+            if (
+                "no visible gpu" in msg
+                or "changed from gpu to cpu" in msg
+                or "not compiled with cuda" in msg
+                or ("cuda" in msg and "fallback" in msg)
+            ):
+                logger.warning(
+                    "Requested XGBoost device='cuda', but CUDA GPU is unavailable "
+                    f"({w.message}). Falling back to device='cpu'."
+                )
+                return "cpu"
+
+        logger.info("XGBoost CUDA GPU verified and enabled (device='cuda').")
+        return "cuda"
+    except Exception as exc:
+        logger.warning(
+            f"Requested XGBoost device='cuda', but CUDA probe failed ({exc}). "
+            "Falling back to device='cpu'."
+        )
+        return "cpu"
+
+
+def validate_dataset_counts(
+    all_files: List[Tuple[Path, str]],
+    max_files: Optional[int] = None,
+    expected_counts: Optional[Dict[str, int]] = None,
+) -> Dict[str, int]:
+    """
+    Logs discovered file counts per hospital_source and enforces expected counts
+    (default Set A = 20,336, Set B = 20,000) when max_files is not specified.
+    """
+    counts = dict(sorted(Counter(tag for _, tag in all_files).items()))
+    logger.info(f"File counts per hospital_source: {counts}")
+
+    targets = expected_counts if expected_counts is not None else EXPECTED_PHYSIONET_COUNTS
+    if max_files is None:
+        for set_name, expected_count in targets.items():
+            if set_name in counts and counts[set_name] != expected_count:
+                raise ValueError(
+                    f"Dataset count mismatch for '{set_name}': expected {expected_count:,} "
+                    f"files, found {counts[set_name]:,}."
+                )
+
+    return counts
 
 
 # ==============================================================================
@@ -260,7 +486,7 @@ def discover_patient_files(
     else:
         sources = [Path(s) for s in data_sources]
 
-    all_files = []
+    per_source_files: List[List[Tuple[Path, str]]] = []
 
     for src in sources:
 
@@ -276,29 +502,56 @@ def discover_patient_files(
             else src.parent.name
         )
 
+        src_items: List[Tuple[Path, str]] = []
         if src.is_dir():
 
             found = sorted(
-                list(src.glob("*.psv"))
-                + list(src.glob("**/*.psv"))
-                + list(src.glob("*.csv"))
-                + list(src.glob("**/*.csv"))
+                set(src.glob("**/*.psv"))
+                | set(src.glob("**/*.csv"))
             )
 
             for f in found:
-                all_files.append((f, source_tag))
+                tag = (
+                    f.parent.name
+                    if f.parent.name in EXPECTED_PHYSIONET_COUNTS
+                    else source_tag
+                )
+                src_items.append((f, tag))
 
         elif src.is_file():
-            all_files.append((src, source_tag))
+            tag = (
+                src.parent.name
+                if src.parent.name in EXPECTED_PHYSIONET_COUNTS
+                else source_tag
+            )
+            src_items.append((src, tag))
 
-    if not all_files:
+        if src_items:
+            per_source_files.append(src_items)
+
+    if not per_source_files:
         raise FileNotFoundError(
             f"No .psv or .csv patient files found across sources: "
             f"{data_sources}"
         )
 
     if max_files:
-        all_files = all_files[:max_files]
+        # Interleave round-robin across data sources so small trials sample every hospital
+        all_files: List[Tuple[Path, str]] = []
+        idx = 0
+        while len(all_files) < max_files:
+            added_any = False
+            for src_list in per_source_files:
+                if idx < len(src_list):
+                    all_files.append(src_list[idx])
+                    added_any = True
+                    if len(all_files) >= max_files:
+                        break
+            if not added_any:
+                break
+            idx += 1
+    else:
+        all_files = [item for src_list in per_source_files for item in src_list]
 
     return all_files
 
@@ -437,6 +690,7 @@ def load_raw_dataset(
         data_sources,
         max_files=max_files
     )
+    validate_dataset_counts(all_files, max_files=max_files)
 
     workers = (
         max_workers
@@ -500,7 +754,40 @@ def load_or_extract_features_with_checkpoints(
     chunk_size: int = 500,
     max_files: Optional[int] = None,
     force_recompute: bool = False,
+    peak_ram_tracker: Optional[List[float]] = None,
+    seed: int = 42,
+    feature_config_hash: str = "",
+    code_version: str = "1.0.0",
+    git_commit: str = "unknown",
+    expected_counts: Optional[Dict[str, int]] = None,
 ) -> pd.DataFrame:
+
+    def _track_ram() -> float:
+        ram_mb = get_process_ram_mb()
+        if peak_ram_tracker is not None:
+            peak_ram_tracker.append(ram_mb)
+        return ram_mb
+
+    all_files = discover_patient_files(
+        data_sources,
+        max_files=max_files
+    )
+    counts = validate_dataset_counts(
+        all_files,
+        max_files=max_files,
+        expected_counts=expected_counts,
+    )
+    expected_manifest = build_cache_manifest(
+        all_files=all_files,
+        counts=counts,
+        chunk_size=chunk_size,
+        seed=seed,
+        max_files=max_files,
+        feature_config_hash=feature_config_hash,
+        code_version=code_version,
+        git_commit=git_commit,
+    )
+    master_manifest_path = processed_features_path.with_suffix(".manifest.json")
 
     # Level 1: Master cache
 
@@ -508,6 +795,11 @@ def load_or_extract_features_with_checkpoints(
         not force_recompute
         and processed_features_path.exists()
     ):
+        validate_cache_manifest(
+            master_manifest_path,
+            expected_manifest,
+            target_label=f"Master feature cache ({processed_features_path})",
+        )
 
         logger.info(
             f"Found master feature cache: "
@@ -523,11 +815,20 @@ def load_or_extract_features_with_checkpoints(
             processed_features_path
         )
 
+        ram_mb = _track_ram()
         logger.info(
             f"Loaded feature matrix: "
             f"{feature_df.shape[0]:,} rows, "
-            f"{feature_df.shape[1]:,} columns."
+            f"{feature_df.shape[1]:,} columns. "
+            f"(Process RAM: {ram_mb:.1f} MB)"
         )
+        if "hospital_source" in feature_df.columns and extractor.patient_id_col in feature_df.columns:
+            hosp_patient_counts = (
+                feature_df.groupby("hospital_source")[extractor.patient_id_col]
+                .nunique()
+                .to_dict()
+            )
+            logger.info(f"Cached patients per hospital_source: {hosp_patient_counts}")
 
         return feature_df
 
@@ -537,18 +838,31 @@ def load_or_extract_features_with_checkpoints(
         parents=True,
         exist_ok=True
     )
+    checkpoint_manifest_path = checkpoint_dir / "manifest.json"
+    existing_chunk_files = list(checkpoint_dir.glob("chunk_*.parquet"))
 
-    all_files = discover_patient_files(
-        data_sources,
-        max_files=max_files
+    if force_recompute:
+        for stale_chunk in existing_chunk_files:
+            stale_chunk.unlink()
+        if checkpoint_manifest_path.exists():
+            checkpoint_manifest_path.unlink()
+        if processed_features_path.exists():
+            processed_features_path.unlink()
+        if master_manifest_path.exists():
+            master_manifest_path.unlink()
+    elif checkpoint_manifest_path.exists() or existing_chunk_files:
+        validate_cache_manifest(
+            checkpoint_manifest_path,
+            expected_manifest,
+            target_label=f"Checkpoint directory ({checkpoint_dir})",
+        )
+
+    checkpoint_manifest_path.write_text(
+        json.dumps(expected_manifest, indent=2),
+        encoding="utf-8",
     )
 
     n_files = len(all_files)
-
-    logger.info(
-        f"Discovered {n_files} patient records. "
-        f"Processing in chunks of {chunk_size}..."
-    )
 
     chunks = [
         all_files[i:i + chunk_size]
@@ -559,9 +873,26 @@ def load_or_extract_features_with_checkpoints(
         )
     ]
 
-    chunk_feature_dfs = []
+    total_chunks = len(chunks)
+    if force_recompute:
+        existing_count = 0
+    else:
+        existing_count = sum(
+            1
+            for idx in range(total_chunks)
+            if (checkpoint_dir / f"chunk_{idx:04d}.parquet").exists()
+        )
+    remaining_count = total_chunks - existing_count
+    logger.info(
+        f"Discovered {n_files:,} patient records ({total_chunks} chunks of {chunk_size}). "
+        f"Checkpoint Resume Status: found {existing_count}/{total_chunks} existing chunks "
+        f"(skipping {existing_count}); {remaining_count} chunks remaining."
+    )
+
+    chunk_paths: List[Path] = []
 
     from tqdm import tqdm
+    import pyarrow.parquet as pq
 
     for idx, chunk in enumerate(
         tqdm(
@@ -582,19 +913,12 @@ def load_or_extract_features_with_checkpoints(
         ):
 
             logger.info(
-                f"Loading checkpoint "
-                f"{idx + 1}/{len(chunks)}: "
+                f"Skipping existing checkpoint "
+                f"{idx + 1}/{total_chunks}: "
                 f"{chunk_file.name}"
             )
 
-            chunk_df = pd.read_parquet(
-                chunk_file
-            )
-
-            chunk_feature_dfs.append(
-                chunk_df
-            )
-
+            chunk_paths.append(chunk_file)
             continue
 
         batch_raw_df = load_file_batch(chunk)
@@ -605,14 +929,7 @@ def load_or_extract_features_with_checkpoints(
         chunk_features = extractor.transform(
             batch_raw_df
         )
-
-        if "hospital_source" in batch_raw_df.columns:
-
-            chunk_features[
-                "hospital_source"
-            ] = batch_raw_df[
-                "hospital_source"
-            ].values
+        del batch_raw_df
 
         chunk_features.to_parquet(
             chunk_file,
@@ -620,24 +937,20 @@ def load_or_extract_features_with_checkpoints(
             compression="snappy"
         )
 
+        n_chunk_rows = len(chunk_features)
+        del chunk_features
+        gc.collect()
+
+        ram_mb = _track_ram()
         logger.info(
             f"Checkpoint saved: "
             f"{chunk_file.name} "
-            f"({len(chunk_features)} rows)"
+            f"({n_chunk_rows} rows) | Process RAM: {ram_mb:.1f} MB"
         )
-
-        chunk_feature_dfs.append(
-            chunk_features
-        )
+        chunk_paths.append(chunk_file)
 
     logger.info(
-        "Assembling all chunk checkpoints "
-        "into master feature dataset..."
-    )
-
-    full_feature_df = pd.concat(
-        chunk_feature_dfs,
-        ignore_index=True
+        "Streaming chunk checkpoints into master feature dataset..."
     )
 
     processed_features_path.parent.mkdir(
@@ -645,18 +958,38 @@ def load_or_extract_features_with_checkpoints(
         exist_ok=True
     )
 
-    full_feature_df.to_parquet(
-        processed_features_path,
-        index=False,
-        compression="snappy"
-    )
+    writer = None
+    writer_schema = None
+    try:
+        for cpath in chunk_paths:
+            table = pq.read_table(cpath)
+            if writer is None:
+                writer_schema = table.schema
+                writer = pq.ParquetWriter(
+                    processed_features_path,
+                    writer_schema,
+                    compression="snappy",
+                )
+            elif table.schema != writer_schema:
+                table = table.cast(writer_schema)
+            writer.write_table(table)
+            del table
+    finally:
+        if writer is not None:
+            writer.close()
+
+    gc.collect()
 
     logger.info(
         f"Master feature cache saved to: "
         f"{processed_features_path.resolve()}"
     )
+    master_manifest_path.write_text(
+        json.dumps(expected_manifest, indent=2),
+        encoding="utf-8",
+    )
 
-    return full_feature_df
+    return pd.read_parquet(processed_features_path)
 
 
 # ==============================================================================
@@ -664,92 +997,147 @@ def load_or_extract_features_with_checkpoints(
 # ==============================================================================
 
 def train_and_evaluate_baselines(
-    config_path: str = "configs/base.yaml",
-    data_dir: Optional[Union[str, List[str]]] = None,
-    output_dir: str = "reports",
+    config_path: Union[str, Path] = "configs/base.yaml",
+    data_dir: Optional[Union[str, Path, List[Union[str, Path]]]] = None,
+    output_dir: Optional[Union[str, Path]] = None,
     use_synthetic: bool = False,
     n_synthetic_patients: int = 150,
     max_files: Optional[int] = None,
     cross_hospital_split: bool = False,
-    checkpoint_dir: str = "data_processed/checkpoints",
-    processed_features_path: str = "data_processed/engineered_features.parquet",
-    chunk_size: int = 500,
+    processed_dir: Optional[Union[str, Path]] = None,
+    checkpoint_dir: Optional[Union[str, Path]] = None,
+    processed_features_path: Optional[Union[str, Path]] = None,
+    reports_dir: Optional[Union[str, Path]] = None,
+    figures_dir: Optional[Union[str, Path]] = None,
+    models_dir: Optional[Union[str, Path]] = None,
+    chunk_size: Optional[int] = None,
     force_recompute: bool = False,
-) -> Dict[str, Dict[str, Union[float, str]]]:
+    seed: Optional[int] = None,
+    xgb_device: Optional[str] = None,
+    expected_counts: Optional[Union[Dict[str, int], List[str]]] = None,
+    allow_single_class_fallback: bool = False,
+) -> Dict[str, Dict[str, Union[float, int, str, None]]]:
 
-    # Load configuration
+    ram_samples_mb: List[float] = [get_process_ram_mb()]
 
-    if Path(config_path).exists():
+    def _record_ram(stage: str) -> float:
+        current_mb = get_process_ram_mb()
+        ram_samples_mb.append(current_mb)
+        logger.debug(f"[{stage}] Process RAM: {current_mb:.1f} MB")
+        return current_mb
 
-        with open(
-            config_path,
-            "r",
-            encoding="utf-8"
-        ) as f:
+    # Load configuration from YAML (source of truth) with explicit CLI overrides
+    cfg = load_config(config_path)
 
-            cfg = yaml.safe_load(f)
+    data_cfg = cfg["data"]
+    feat_cfg = cfg["features"]
+    split_cfg = cfg["split"]
+    models_cfg = cfg["models"]
+    eval_cfg = cfg["evaluation"]
+    out_cfg = cfg["output"]
 
+    resolved_seed = int(seed if seed is not None else cfg.get("seed", 42))
+    np.random.seed(resolved_seed)
+
+    resolved_chunk_size = int(
+        chunk_size if chunk_size is not None else data_cfg.get("chunk_size", 500)
+    )
+    resolved_processed_dir = (
+        Path(processed_dir)
+        if processed_dir is not None
+        else Path(data_cfg.get("processed_dir", "data_processed"))
+    )
+    resolved_checkpoint_dir = (
+        Path(checkpoint_dir)
+        if checkpoint_dir is not None
+        else resolved_processed_dir / "checkpoints"
+    )
+    resolved_processed_path = (
+        Path(processed_features_path)
+        if processed_features_path is not None
+        else resolved_processed_dir / "engineered_features.parquet"
+    )
+
+    if reports_dir is not None:
+        resolved_reports_dir = Path(reports_dir)
+    elif output_dir is not None:
+        resolved_reports_dir = Path(output_dir)
     else:
+        resolved_reports_dir = Path(out_cfg.get("reports_dir", "reports"))
 
-        cfg = {}
+    if figures_dir is not None:
+        resolved_figures_dir = Path(figures_dir)
+    elif reports_dir is not None or output_dir is not None:
+        resolved_figures_dir = resolved_reports_dir / "figures"
+    else:
+        resolved_figures_dir = Path(
+            out_cfg.get("figures_dir", resolved_reports_dir / "figures")
+        )
 
-    seed = cfg.get("seed", 42)
+    resolved_models_dir = (
+        Path(models_dir)
+        if models_dir is not None
+        else Path(out_cfg.get("models_dir", "models"))
+    )
 
-    np.random.seed(seed)
+    xgb_params = models_cfg.get("xgboost", {})
+    requested_xgb_device = xgb_device if xgb_device is not None else xgb_params.get("device", "cpu")
+    resolved_xgb_device = resolve_xgb_device(requested_xgb_device)
+
+    patient_id_col = eval_cfg.get("id_column", "patient_id")
+    time_col = eval_cfg.get("time_column", "ICULOS")
+    target_col = eval_cfg.get("target_column", "SepsisLabel")
+    threshold_strategy = eval_cfg.get("threshold_strategy", "f1_optimal")
+    dpi = int(eval_cfg.get("dpi", 300))
+
+    train_frac = float(split_cfg.get("train_frac", 0.70))
+    val_frac = float(split_cfg.get("val_frac", 0.15))
+    n_splits = int(split_cfg.get("n_splits", 5))
+    code_version = str(cfg.get("project", {}).get("version", "1.0.0"))
+    git_commit = get_git_commit()
+    feat_hash = compute_feature_config_hash(
+        feat_cfg, id_col=patient_id_col, time_col=time_col, target_col=target_col
+    )
+    if isinstance(expected_counts, dict):
+        resolved_expected_counts = {str(k): int(v) for k, v in expected_counts.items()}
+    else:
+        resolved_expected_counts = parse_expected_counts(
+            expected_counts,
+            config_defaults=data_cfg.get("expected_counts"),
+        )
+
+    logger.info(
+        f"Git commit: {git_commit} | Code version: {code_version} | "
+        f"Config loaded ({config_path}): seed={resolved_seed}, "
+        f"chunk_size={resolved_chunk_size}, split={train_frac:.2f}/{val_frac:.2f}/"
+        f"{split_cfg.get('test_frac', 0.15):.2f} (n_splits={n_splits}), "
+        f"threshold_strategy={threshold_strategy}, xgb_device={resolved_xgb_device}, "
+        f"expected_counts={resolved_expected_counts}"
+    )
 
     extractor = TemporalFeatureExtractor(
-        windows_hours=cfg.get(
-            "features", {}
-        ).get(
-            "windows_hours",
-            [6, 12, 24]
-        ),
-
-        aggregations=cfg.get(
-            "features", {}
-        ).get(
-            "aggregations",
-            ["mean", "min", "max", "std"]
-        ),
-
-        delta_hours=cfg.get(
-            "features", {}
-        ).get(
-            "delta_hours",
-            [1, 3, 6]
-        ),
-
-        include_clinical_scores=cfg.get(
-            "features", {}
-        ).get(
-            "include_clinical_scores",
-            True
-        ),
-
-        include_missingness=cfg.get(
-            "features", {}
-        ).get(
-            "include_missingness",
-            True
-        ),
-
-        include_deltas=cfg.get(
-            "features", {}
-        ).get(
-            "include_deltas",
-            True
-        ),
-
-        patient_id_col="patient_id",
-        time_col="ICULOS",
-        target_col="SepsisLabel",
+        windows_hours=feat_cfg.get("windows_hours", [6, 12, 24]),
+        aggregations=feat_cfg.get("aggregations", ["mean", "min", "max", "std"]),
+        delta_hours=feat_cfg.get("delta_hours", [1, 3, 6]),
+        vital_columns=feat_cfg.get("vital_columns"),
+        lab_columns=feat_cfg.get("lab_columns"),
+        demographic_columns=feat_cfg.get("demographic_columns"),
+        include_clinical_scores=feat_cfg.get("include_clinical_scores", True),
+        include_missingness=feat_cfg.get("include_missingness", True),
+        include_deltas=feat_cfg.get("include_deltas", True),
+        patient_id_col=patient_id_col,
+        time_col=time_col,
+        target_col=target_col,
+        passthrough_cols=["hospital_source"],
     )
 
     # ==========================================================================
     # Dataset acquisition
     # ==========================================================================
 
-    if use_synthetic or not data_dir:
+    is_synthetic_run = bool(use_synthetic or not data_dir)
+
+    if is_synthetic_run:
 
         logger.info(
             "Initializing baseline training using "
@@ -758,7 +1146,7 @@ def train_and_evaluate_baselines(
 
         raw_df = generate_synthetic_icu_cohort(
             n_patients=n_synthetic_patients,
-            seed=seed
+            seed=resolved_seed,
         )
 
         feature_matrix = extractor.transform(
@@ -775,26 +1163,29 @@ def train_and_evaluate_baselines(
             load_or_extract_features_with_checkpoints(
                 extractor=extractor,
                 data_sources=data_dir,
-                processed_features_path=Path(
-                    processed_features_path
-                ),
-                checkpoint_dir=Path(
-                    checkpoint_dir
-                ),
-                chunk_size=chunk_size,
+                processed_features_path=resolved_processed_path,
+                checkpoint_dir=resolved_checkpoint_dir,
+                chunk_size=resolved_chunk_size,
                 max_files=max_files,
                 force_recompute=force_recompute,
+                peak_ram_tracker=ram_samples_mb,
+                seed=resolved_seed,
+                feature_config_hash=feat_hash,
+                code_version=code_version,
+                git_commit=git_commit,
+                expected_counts=resolved_expected_counts,
             )
         )
+    _record_ram("after_feature_load")
 
     # ==========================================================================
     # Feature preparation
     # ==========================================================================
 
     exclude_cols = {
-        "patient_id",
-        "ICULOS",
-        "SepsisLabel",
+        patient_id_col,
+        time_col,
+        target_col,
         "hospital_source",
     }
 
@@ -803,9 +1194,6 @@ def train_and_evaluate_baselines(
         for c in feature_matrix.columns
         if c not in exclude_cols
     ]
-
-    target_col = "SepsisLabel"
-    patient_id_col = "patient_id"
 
     float_cols = (
         feature_matrix[feature_cols]
@@ -834,13 +1222,18 @@ def train_and_evaluate_baselines(
 
     y = feature_matrix[
         target_col
-    ].values.astype(
-        np.int32
+    ].to_numpy(
+        dtype=np.int32
     )
 
-    patient_ids = feature_matrix[
-        patient_id_col
-    ].values
+    patient_ids = np.asarray(
+        feature_matrix[patient_id_col].to_numpy()
+    )
+    times = (
+        feature_matrix[time_col].to_numpy(dtype=np.float32)
+        if time_col in feature_matrix.columns
+        else np.arange(len(feature_matrix), dtype=np.float32)
+    )
 
     # ==========================================================================
     # Patient-level partitioning
@@ -850,9 +1243,10 @@ def train_and_evaluate_baselines(
         "Partitioning cohort by unique patient IDs..."
     )
 
-    hospitals = feature_matrix.get(
-        "hospital_source",
-        None
+    hospitals = (
+        feature_matrix["hospital_source"]
+        if "hospital_source" in feature_matrix.columns
+        else None
     )
 
     if (
@@ -862,7 +1256,7 @@ def train_and_evaluate_baselines(
     ):
 
         unique_hosp = sorted(
-            hospitals.unique()
+            str(h) for h in hospitals.unique()
         )
 
         train_hosp = unique_hosp[0]
@@ -874,54 +1268,58 @@ def train_and_evaluate_baselines(
             f"Testing on '{test_hosp}'"
         )
 
+        hosp_str = hospitals.astype(str)
         train_val_mask = (
-            hospitals == train_hosp
-        ).values
+            hosp_str == train_hosp
+        ).to_numpy()
 
         test_mask = (
-            hospitals == test_hosp
-        ).values
+            hosp_str == test_hosp
+        ).to_numpy()
 
-        train_val_pids = np.unique(
-            patient_ids[
-                train_val_mask
-            ]
+        train_val_max_label = (
+            feature_matrix.loc[train_val_mask]
+            .groupby(patient_id_col)[target_col]
+            .max()
         )
+        pos_tv = np.array(train_val_max_label[train_val_max_label > 0].index.to_numpy(), copy=True)
+        neg_tv = np.array(train_val_max_label[train_val_max_label == 0].index.to_numpy(), copy=True)
 
-        np.random.seed(seed)
+        rng_split = np.random.default_rng(resolved_seed)
+        rng_split.shuffle(pos_tv)
+        rng_split.shuffle(neg_tv)
 
-        np.random.shuffle(
-            train_val_pids
+        tv_ratio = train_frac / max(1e-6, train_frac + val_frac)
+
+        def _split_train_val(pids, ratio):
+            n = len(pids)
+            if n == 0:
+                return [], []
+            if n == 1:
+                return list(pids), []
+            split_pt = max(1, min(n - 1, int(n * ratio)))
+            return list(pids[:split_pt]), list(pids[split_pt:])
+
+        pos_tr, pos_va = _split_train_val(pos_tv, tv_ratio)
+        neg_tr, neg_va = _split_train_val(neg_tv, tv_ratio)
+        train_pids = set(pos_tr + neg_tr)
+        val_pids = set(pos_va + neg_va)
+
+        pid_series = pd.Series(
+            patient_ids
         )
-
-        split_pt = int(
-            len(train_val_pids) * 0.85
-        )
-
-        train_pids = set(
-            train_val_pids[:split_pt]
-        )
-
-        val_pids = set(
-            train_val_pids[split_pt:]
-        )
-
         train_mask = (
             train_val_mask
-            & pd.Series(
-                patient_ids
-            ).isin(
+            & pid_series.isin(
                 train_pids
-            ).values
+            ).to_numpy()
         )
 
         val_mask = (
             train_val_mask
-            & pd.Series(
-                patient_ids
-            ).isin(
+            & pid_series.isin(
                 val_pids
-            ).values
+            ).to_numpy()
         )
 
     else:
@@ -933,12 +1331,12 @@ def train_and_evaluate_baselines(
             .groupby(patient_id_col)[target_col]
             .max()
         )
-        pos_pids = patient_max_label[patient_max_label > 0].index.to_numpy()
-        neg_pids = patient_max_label[patient_max_label == 0].index.to_numpy()
+        pos_pids = np.array(patient_max_label[patient_max_label > 0].index.to_numpy(), copy=True)
+        neg_pids = np.array(patient_max_label[patient_max_label == 0].index.to_numpy(), copy=True)
 
-        np.random.seed(seed)
-        np.random.shuffle(pos_pids)
-        np.random.shuffle(neg_pids)
+        rng_split = np.random.default_rng(resolved_seed)
+        rng_split.shuffle(pos_pids)
+        rng_split.shuffle(neg_pids)
 
         def _split_pids(pids, train_ratio=0.70, val_ratio=0.15):
             n = len(pids)
@@ -962,8 +1360,8 @@ def train_and_evaluate_baselines(
                     n_va = max(0, n_va - 1)
             return list(pids[:n_tr]), list(pids[n_tr:n_tr + n_va]), list(pids[n_tr + n_va:])
 
-        pos_train, pos_val, pos_test = _split_pids(pos_pids, 0.70, 0.15)
-        neg_train, neg_val, neg_test = _split_pids(neg_pids, 0.70, 0.15)
+        pos_train, pos_val, pos_test = _split_pids(pos_pids, train_frac, val_frac)
+        neg_train, neg_val, neg_test = _split_pids(neg_pids, train_frac, val_frac)
 
         train_pids = set(pos_train + neg_train)
         val_pids = set(pos_val + neg_val)
@@ -976,19 +1374,19 @@ def train_and_evaluate_baselines(
         train_mask = (
             pid_series
             .isin(train_pids)
-            .values
+            .to_numpy()
         )
 
         val_mask = (
             pid_series
             .isin(val_pids)
-            .values
+            .to_numpy()
         )
 
         test_mask = (
             pid_series
             .isin(test_pids)
-            .values
+            .to_numpy()
         )
 
     y_train = y[
@@ -1003,12 +1401,37 @@ def train_and_evaluate_baselines(
         test_mask
     ]
 
+    patient_ids_test = patient_ids[test_mask]
+    times_test = times[test_mask]
+
     logger.info(
         f"Data Partitioning: "
         f"Train={np.sum(train_mask):,} rows | "
         f"Val={np.sum(val_mask):,} rows | "
         f"Test={np.sum(test_mask):,} rows"
     )
+
+    allow_fallback = bool(is_synthetic_run or allow_single_class_fallback)
+    if allow_single_class_fallback and not is_synthetic_run:
+        logger.warning(
+            "LOUD WARNING: --allow_single_class_fallback is enabled on real data "
+            "(intended ONLY for small --max_files trials)."
+        )
+
+    has_val_pos = bool(np.sum(y_val == 1) > 0)
+    has_val_neg = bool(np.sum(y_val == 0) > 0)
+    if not allow_fallback and not (has_val_pos and has_val_neg):
+        raise ValueError(
+            f"Real-data validation split must contain both classes "
+            f"(got pos={int(np.sum(y_val == 1))}, neg={int(np.sum(y_val == 0))})."
+        )
+    has_test_pos = bool(np.sum(y_test == 1) > 0)
+    has_test_neg = bool(np.sum(y_test == 0) > 0)
+    if not allow_fallback and not (has_test_pos and has_test_neg):
+        raise ValueError(
+            f"Real-data test split must contain both classes "
+            f"(got pos={int(np.sum(y_test == 1))}, neg={int(np.sum(y_test == 0))})."
+        )
 
     # ==========================================================================
     # Class imbalance
@@ -1043,6 +1466,7 @@ def train_and_evaluate_baselines(
     )
 
     results_dict = {}
+    thresholds_dict: Dict[str, float] = {}
     metrics_summary = []
 
     # ==========================================================================
@@ -1053,116 +1477,55 @@ def train_and_evaluate_baselines(
         "Training Model 1: XGBoost Gradient Boosting Classifier..."
     )
 
-    xgb_params = cfg.get(
-        "models",
-        {}
-    ).get(
-        "xgboost",
-        {}
-    )
-
     xgb_model = xgb.XGBClassifier(
-
-        n_estimators=xgb_params.get(
-            "n_estimators",
-            100
-        ),
-
-        learning_rate=xgb_params.get(
-            "learning_rate",
-            0.05
-        ),
-
-        max_depth=xgb_params.get(
-            "max_depth",
-            5
-        ),
-
-        subsample=xgb_params.get(
-            "subsample",
-            0.8
-        ),
-
-        colsample_bytree=xgb_params.get(
-            "colsample_bytree",
-            0.8
-        ),
-
+        n_estimators=int(xgb_params.get("n_estimators", 300)),
+        learning_rate=float(xgb_params.get("learning_rate", 0.05)),
+        max_depth=int(xgb_params.get("max_depth", 5)),
+        subsample=float(xgb_params.get("subsample", 0.8)),
+        colsample_bytree=float(xgb_params.get("colsample_bytree", 0.8)),
         scale_pos_weight=scale_pos,
-
-        tree_method="hist",
-
-        eval_metric="aucpr",
-
-        early_stopping_rounds=xgb_params.get(
-            "early_stopping_rounds",
-            30
-        ),
-
-        random_state=seed,
-
-        n_jobs=4,
+        tree_method=xgb_params.get("tree_method", "hist"),
+        device=resolved_xgb_device,
+        eval_metric=xgb_params.get("eval_metric", "aucpr"),
+        early_stopping_rounds=xgb_params.get("early_stopping_rounds", 30),
+        random_state=int(xgb_params.get("random_state", resolved_seed)),
+        n_jobs=int(xgb_params.get("n_jobs", -1)),
     )
 
     # --------------------------------------------------------------------------
-    # Create train / validation / test feature matrices
-    # --------------------------------------------------------------------------
-
-    X_train_xgb = feature_matrix.loc[
-        train_mask,
-        feature_cols
-    ]
-
-    X_val_xgb = feature_matrix.loc[
-        val_mask,
-        feature_cols
-    ]
-
-    X_test_xgb = feature_matrix.loc[
-        test_mask,
-        feature_cols
-    ]
-
-    # --------------------------------------------------------------------------
-    # MEMORY GUARD FOR XGBOOST
+    # MEMORY GUARD FOR XGBOOST (subsample indices before slicing DataFrame)
     # --------------------------------------------------------------------------
 
     max_xgb_train_rows = 200000
+    train_idx = np.flatnonzero(train_mask)
+    val_idx = np.flatnonzero(val_mask)
+    test_idx = np.flatnonzero(test_mask)
 
-    if len(y_train) > max_xgb_train_rows:
+    if len(train_idx) > max_xgb_train_rows:
 
         logger.info(
             f"Memory Guard: Subsampling "
             f"{max_xgb_train_rows:,} rows "
-            f"from {len(y_train):,} "
+            f"from {len(train_idx):,} "
             f"training rows for XGBoost..."
         )
 
         rng = np.random.default_rng(
-            seed
+            resolved_seed
         )
 
-        xgb_indices = rng.choice(
-            len(y_train),
+        xgb_pos = rng.choice(
+            len(train_idx),
             size=max_xgb_train_rows,
             replace=False
         )
-
-        X_train_xgb = (
-            X_train_xgb.iloc[
-                xgb_indices
-            ]
-        )
-
-        y_train_xgb = (
-            y_train[
-                xgb_indices
-            ]
-        )
-
+        xgb_train_idx = train_idx[xgb_pos]
     else:
+        xgb_train_idx = train_idx
 
-        y_train_xgb = y_train
+    X_train_xgb = feature_matrix.iloc[xgb_train_idx][feature_cols]
+    y_train_xgb = y[xgb_train_idx]
+    X_val_xgb = feature_matrix.iloc[val_idx][feature_cols]
 
     logger.info(
         f"XGBoost training rows: "
@@ -1196,19 +1559,61 @@ def train_and_evaluate_baselines(
             "early stopping disabled for this run."
         )
 
-    xgb_model.fit(
-        X_train_xgb,
-        y_train_xgb,
-        eval_set=eval_set,
-        verbose=False,
+    try:
+        xgb_model.fit(
+            X_train_xgb,
+            y_train_xgb,
+            eval_set=eval_set,
+            verbose=False,
+        )
+    except xgb.core.XGBoostError as exc:
+        if resolved_xgb_device == "cuda":
+            logger.warning(
+                f"XGBoost CUDA fit failed ({exc}); falling back to device='cpu'."
+            )
+            resolved_xgb_device = "cpu"
+            xgb_model.set_params(device="cpu")
+            xgb_model.fit(
+                X_train_xgb,
+                y_train_xgb,
+                eval_set=eval_set,
+                verbose=False,
+            )
+        else:
+            raise
+    _record_ram("after_xgboost_fit")
+
+    # Select threshold strictly on validation set (never on test set)
+    if len(y_val) > 0:
+        xgb_val_probs = xgb_model.predict_proba(X_val_xgb)[:, 1]
+        xgb_thresh, xgb_thresh_src = select_threshold(
+            y_val,
+            xgb_val_probs,
+            strategy=threshold_strategy,
+            allow_single_class_fallback=allow_fallback,
+        )
+    elif allow_fallback:
+        logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
+        xgb_thresh, xgb_thresh_src = 0.5, "val:empty_fallback_0.5"
+    else:
+        raise ValueError("Real-data validation split is empty; cannot select threshold.")
+
+    logger.info(
+        f"XGBoost threshold selected: {xgb_thresh:.4f} (source={xgb_thresh_src})"
     )
 
-    xgb_probs = (
-        xgb_model
-        .predict_proba(
-            X_test_xgb
-        )[:, 1]
-    )
+    del X_train_xgb, y_train_xgb, X_val_xgb
+    gc.collect()
+
+    # Predict on test split in memory-bounded batches
+    eval_batch_size = 200000
+    xgb_prob_chunks = []
+    for start in range(0, len(test_idx), eval_batch_size):
+        batch_idx = test_idx[start:start + eval_batch_size]
+        X_test_batch = feature_matrix.iloc[batch_idx][feature_cols]
+        xgb_prob_chunks.append(xgb_model.predict_proba(X_test_batch)[:, 1])
+        del X_test_batch
+    xgb_probs = np.concatenate(xgb_prob_chunks) if xgb_prob_chunks else np.empty(0, dtype=np.float32)
 
     results_dict[
         "XGBoost"
@@ -1216,12 +1621,17 @@ def train_and_evaluate_baselines(
         y_test,
         xgb_probs
     )
+    thresholds_dict["XGBoost"] = xgb_thresh
 
     xgb_metrics = (
         compute_clinical_metrics(
             y_test,
             xgb_probs,
-            model_name="XGBoost"
+            model_name="XGBoost",
+            threshold=xgb_thresh,
+            threshold_source=xgb_thresh_src,
+            patient_ids=patient_ids_test,
+            times=times_test,
         )
     )
 
@@ -1233,15 +1643,9 @@ def train_and_evaluate_baselines(
         f"XGBoost Classifier — "
         f"AUROC: {xgb_metrics['AUROC']:.3f} | "
         f"AUPRC: {xgb_metrics['AUPRC']:.3f} | "
-        f"F1: {xgb_metrics['F1_Score']:.3f}"
+        f"F1: {xgb_metrics['F1_Score']:.3f} | "
+        f"Utility: {xgb_metrics['PhysioNet_Utility']}"
     )
-
-    # Free XGBoost feature matrices
-
-    del X_val_xgb
-    del X_test_xgb
-    del X_train_xgb
-    del y_train_xgb
 
     gc.collect()
 
@@ -1255,19 +1659,7 @@ def train_and_evaluate_baselines(
 
     max_lr_train_rows = 150000
 
-    # Recreate train/test feature matrices
-
-    X_train_lr_source = feature_matrix.loc[
-        train_mask,
-        feature_cols
-    ]
-
-    X_test_lr_source = feature_matrix.loc[
-        test_mask,
-        feature_cols
-    ]
-
-    if len(y_train) > max_lr_train_rows:
+    if len(train_idx) > max_lr_train_rows:
 
         logger.info(
             f"Memory Guard: Subsampling "
@@ -1277,57 +1669,45 @@ def train_and_evaluate_baselines(
         )
 
         rng = np.random.default_rng(
-            seed
+            resolved_seed
         )
 
-        sub_indices = rng.choice(
-            len(y_train),
+        lr_pos = rng.choice(
+            len(train_idx),
             size=max_lr_train_rows,
             replace=False
         )
-
-        X_train_lr = (
-            X_train_lr_source.iloc[
-                sub_indices
-            ]
-        )
-
-        y_train_lr = (
-            y_train[
-                sub_indices
-            ]
-        )
-
+        lr_train_idx = train_idx[lr_pos]
     else:
+        lr_train_idx = train_idx
 
-        X_train_lr = X_train_lr_source
-        y_train_lr = y_train
+    X_train_lr = feature_matrix.iloc[lr_train_idx][feature_cols]
+    y_train_lr = y[lr_train_idx]
+    X_val_lr_source = feature_matrix.iloc[val_idx][feature_cols]
 
-    # Median imputation
-
+    # Median imputation learned strictly from training fold
     col_medians = (
         X_train_lr
         .median()
+        .fillna(0.0)
         .astype(np.float32)
     )
 
     X_train_lr_imp = (
         X_train_lr
         .fillna(col_medians)
-        .values
-        .astype(np.float32)
+        .to_numpy(dtype=np.float32)
     )
 
-    X_test_lr_imp = (
-        X_test_lr_source
+    X_val_lr_imp = (
+        X_val_lr_source
         .fillna(col_medians)
-        .values
-        .astype(np.float32)
+        .to_numpy(dtype=np.float32)
     )
 
     # Sanitize NaNs and infinite values directly on the numpy arrays before scaling
     X_train_lr_imp = np.nan_to_num(X_train_lr_imp, nan=0.0, posinf=0.0, neginf=0.0)
-    X_test_lr_imp = np.nan_to_num(X_test_lr_imp, nan=0.0, posinf=0.0, neginf=0.0)
+    X_val_lr_imp = np.nan_to_num(X_val_lr_imp, nan=0.0, posinf=0.0, neginf=0.0)
     scaler = StandardScaler()
 
     X_train_scaled = (
@@ -1336,40 +1716,77 @@ def train_and_evaluate_baselines(
         )
     )
 
-    X_test_scaled = (
+    X_val_scaled = (
         scaler.transform(
-            X_test_lr_imp
+            X_val_lr_imp
         )
+        if len(X_val_lr_imp) > 0
+        else X_val_lr_imp
     )
 
     del X_train_lr
     del X_train_lr_imp
-    del X_test_lr_source
-    del X_test_lr_imp
-    del X_train_lr_source
+    del X_val_lr_source
+    del X_val_lr_imp
 
     gc.collect()
 
-    lr_model = LogisticRegression(
-        penalty="l2",
-        C=0.1,
-        solver="lbfgs",
-        max_iter=1000,
-        class_weight="balanced",
-        random_state=seed,
-    )
+    lr_params = models_cfg.get("logistic_regression", {})
+    lr_kwargs = {
+        "C": float(lr_params.get("C", 0.1)),
+        "solver": lr_params.get("solver", "lbfgs"),
+        "max_iter": int(lr_params.get("max_iter", 1000)),
+        "class_weight": lr_params.get("class_weight", "balanced"),
+        "random_state": int(lr_params.get("random_state", resolved_seed)),
+    }
+    penalty_val = lr_params.get("penalty", "l2")
+    if penalty_val == "l1":
+        lr_kwargs["l1_ratio"] = 1.0
+    elif penalty_val not in (None, "l2"):
+        lr_kwargs["penalty"] = penalty_val
+
+    lr_model = LogisticRegression(**lr_kwargs)
 
     lr_model.fit(
         X_train_scaled,
         y_train_lr
     )
+    _record_ram("after_lr_fit")
+    del X_train_scaled
+    gc.collect()
 
-    lr_probs = (
-        lr_model
-        .predict_proba(
-            X_test_scaled
-        )[:, 1]
+    # Select threshold strictly on validation set (never on test set)
+    if len(y_val) > 0:
+        lr_val_probs = lr_model.predict_proba(X_val_scaled)[:, 1]
+        lr_thresh, lr_thresh_src = select_threshold(
+            y_val,
+            lr_val_probs,
+            strategy=threshold_strategy,
+            allow_single_class_fallback=allow_fallback,
+        )
+    elif allow_fallback:
+        logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
+        lr_thresh, lr_thresh_src = 0.5, "val:empty_fallback_0.5"
+    else:
+        raise ValueError("Real-data validation split is empty; cannot select threshold.")
+
+    del X_val_scaled
+    gc.collect()
+
+    logger.info(
+        f"Logistic Regression threshold selected: {lr_thresh:.4f} (source={lr_thresh_src})"
     )
+
+    lr_prob_chunks = []
+    for start in range(0, len(test_idx), eval_batch_size):
+        batch_idx = test_idx[start:start + eval_batch_size]
+        X_test_batch = feature_matrix.iloc[batch_idx][feature_cols]
+        X_test_imp = X_test_batch.fillna(col_medians).to_numpy(dtype=np.float32)
+        X_test_imp = np.nan_to_num(X_test_imp, nan=0.0, posinf=0.0, neginf=0.0)
+        X_test_scaled_batch = scaler.transform(X_test_imp)
+        lr_prob_chunks.append(lr_model.predict_proba(X_test_scaled_batch)[:, 1])
+        del X_test_batch, X_test_imp, X_test_scaled_batch
+    lr_probs = np.concatenate(lr_prob_chunks) if lr_prob_chunks else np.empty(0, dtype=np.float32)
 
     results_dict[
         "Logistic Regression"
@@ -1377,12 +1794,17 @@ def train_and_evaluate_baselines(
         y_test,
         lr_probs
     )
+    thresholds_dict["Logistic Regression"] = lr_thresh
 
     lr_metrics = (
         compute_clinical_metrics(
             y_test,
             lr_probs,
-            model_name="Logistic Regression"
+            model_name="Logistic Regression",
+            threshold=lr_thresh,
+            threshold_source=lr_thresh_src,
+            patient_ids=patient_ids_test,
+            times=times_test,
         )
     )
 
@@ -1394,11 +1816,9 @@ def train_and_evaluate_baselines(
         f"Logistic Regression — "
         f"AUROC: {lr_metrics['AUROC']:.3f} | "
         f"AUPRC: {lr_metrics['AUPRC']:.3f} | "
-        f"F1: {lr_metrics['F1_Score']:.3f}"
+        f"F1: {lr_metrics['F1_Score']:.3f} | "
+        f"Utility: {lr_metrics['PhysioNet_Utility']}"
     )
-
-    del X_train_scaled
-    del X_test_scaled
 
     gc.collect()
 
@@ -1406,16 +1826,7 @@ def train_and_evaluate_baselines(
     # 5. Export Reports
     # ==========================================================================
 
-    out_path = Path(
-        output_dir
-    )
-
-    figures_path = (
-        out_path
-        / "figures"
-    )
-
-    figures_path.mkdir(
+    resolved_figures_dir.mkdir(
         parents=True,
         exist_ok=True
     )
@@ -1424,23 +1835,15 @@ def train_and_evaluate_baselines(
 
     save_metrics_report(
         metrics_summary,
-        output_dir=out_path
+        output_dir=resolved_reports_dir
     )
 
     # Figures
 
-    dpi = cfg.get(
-        "evaluation",
-        {}
-    ).get(
-        "dpi",
-        300
-    )
-
     plot_roc_curves(
         results_dict,
         save_path=(
-            figures_path
+            resolved_figures_dir
             / "roc_curves.png"
         ),
         dpi=dpi
@@ -1449,7 +1852,7 @@ def train_and_evaluate_baselines(
     plot_precision_recall_curves(
         results_dict,
         save_path=(
-            figures_path
+            resolved_figures_dir
             / "precision_recall_curves.png"
         ),
         dpi=dpi
@@ -1458,7 +1861,7 @@ def train_and_evaluate_baselines(
     plot_calibration_curves(
         results_dict,
         save_path=(
-            figures_path
+            resolved_figures_dir
             / "calibration_curves.png"
         ),
         dpi=dpi
@@ -1467,9 +1870,10 @@ def train_and_evaluate_baselines(
     plot_confusion_matrices(
         results_dict,
         save_path=(
-            figures_path
+            resolved_figures_dir
             / "confusion_matrices.png"
         ),
+        thresholds=thresholds_dict,
         dpi=dpi
     )
 
@@ -1482,7 +1886,7 @@ def train_and_evaluate_baselines(
             "Trajectory Predictors (XGBoost)"
         ),
         save_path=(
-            figures_path
+            resolved_figures_dir
             / "feature_importance.png"
         ),
         dpi=dpi
@@ -1492,42 +1896,44 @@ def train_and_evaluate_baselines(
     # Save models
     # ==========================================================================
 
-    models_dir = Path(
-        "models"
-    )
-
-    models_dir.mkdir(
+    resolved_models_dir.mkdir(
         parents=True,
         exist_ok=True
     )
 
     joblib.dump(
         lr_model,
-        models_dir
+        resolved_models_dir
         / "logistic_regression_baseline.joblib"
     )
 
     joblib.dump(
         xgb_model,
-        models_dir
+        resolved_models_dir
         / "xgboost_baseline.joblib"
     )
 
     joblib.dump(
         col_medians,
-        models_dir
+        resolved_models_dir
         / "feature_medians.joblib"
     )
 
     joblib.dump(
         scaler,
-        models_dir
+        resolved_models_dir
         / "feature_scaler.joblib"
     )
 
     logger.info(
         f"Saved model checkpoints and scalers to: "
-        f"{models_dir.resolve()}"
+        f"{resolved_models_dir.resolve()}"
+    )
+
+    _record_ram("end")
+    peak_ram_mb = max(ram_samples_mb)
+    logger.info(
+        f"Peak Process RAM: {peak_ram_mb:.1f} MB ({peak_ram_mb / 1024.0:.2f} GB)"
     )
 
     logger.info(
@@ -1577,8 +1983,36 @@ if __name__ == "__main__":
     parser.add_argument(
         "--output_dir",
         type=str,
-        default="reports",
-        help="Output directory for reports & figures"
+        default=None,
+        help="Alias for --reports_dir (defaults to config)"
+    )
+
+    parser.add_argument(
+        "--reports_dir",
+        type=str,
+        default=None,
+        help="Override output directory for baseline_metrics.json/.md (defaults to config)"
+    )
+
+    parser.add_argument(
+        "--figures_dir",
+        type=str,
+        default=None,
+        help="Override output directory for 300 DPI figures (defaults to config)"
+    )
+
+    parser.add_argument(
+        "--models_dir",
+        type=str,
+        default=None,
+        help="Override output directory for serialized .joblib models (defaults to config)"
+    )
+
+    parser.add_argument(
+        "--processed_dir",
+        type=str,
+        default=None,
+        help="Override base directory for processed cache and checkpoints (defaults to config)"
     )
 
     parser.add_argument(
@@ -1619,34 +2053,56 @@ if __name__ == "__main__":
     parser.add_argument(
         "--checkpoint_dir",
         type=str,
-        default="data_processed/checkpoints",
+        default=None,
         help=(
-            "Directory to store intermediate "
-            "batch checkpoints"
+            "Override directory to store intermediate batch checkpoints (defaults to config)"
         )
     )
 
     parser.add_argument(
         "--processed_features",
         type=str,
-        default=(
-            "data_processed/"
-            "engineered_features.parquet"
-        ),
+        default=None,
         help=(
-            "Path to master precomputed "
-            "parquet feature table"
+            "Override path to master precomputed parquet feature table (defaults to config)"
         )
     )
 
     parser.add_argument(
         "--chunk_size",
         type=int,
-        default=500,
+        default=None,
         help=(
-            "Number of patient files to process "
-            "per checkpoint chunk"
+            "Override number of patient files per checkpoint chunk (defaults to config)"
         )
+    )
+
+    parser.add_argument(
+        "--xgb_device",
+        type=str,
+        choices=["cpu", "cuda"],
+        default=None,
+        help="Override XGBoost execution device ('cpu' or 'cuda'; defaults to config)"
+    )
+
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Override random seed (defaults to config)"
+    )
+
+    parser.add_argument(
+        "--expected_counts",
+        nargs="+",
+        default=None,
+        help="Override expected file counts per hospital_source (e.g. training_setA=20336 training_setB=20000)"
+    )
+
+    parser.add_argument(
+        "--allow_single_class_fallback",
+        action="store_true",
+        help="Allow threshold=0.5 fallback on single-class validation (intended ONLY for small --max_files trials)"
     )
 
     parser.add_argument(
@@ -1661,28 +2117,23 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     train_and_evaluate_baselines(
-
         config_path=args.config,
-
         data_dir=args.data_dir,
-
         output_dir=args.output_dir,
-
         use_synthetic=args.use_synthetic,
-
         n_synthetic_patients=args.n_patients,
-
         max_files=args.max_files,
-
         cross_hospital_split=args.cross_hospital,
-
+        processed_dir=args.processed_dir,
         checkpoint_dir=args.checkpoint_dir,
-
-        processed_features_path=(
-            args.processed_features
-        ),
-
+        processed_features_path=args.processed_features,
+        reports_dir=args.reports_dir,
+        figures_dir=args.figures_dir,
+        models_dir=args.models_dir,
         chunk_size=args.chunk_size,
-
         force_recompute=args.force_recompute,
+        seed=args.seed,
+        xgb_device=args.xgb_device,
+        expected_counts=args.expected_counts,
+        allow_single_class_fallback=args.allow_single_class_fallback,
     )

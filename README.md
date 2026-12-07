@@ -116,7 +116,14 @@ python scripts/train_baseline.py --use_synthetic --n_patients 150
 ```
 *This synthesizes 150 realistic ICU patient trajectories with clinical deterioration dynamics, runs the complete feature engineering pipeline, trains Logistic Regression and XGBoost, and generates all publication-grade figures in `reports/figures/`.*
 
-### 4. Run Automated Test Suite
+### 5. Running on Google Colab (T4 GPU)
+To run full-cohort benchmarks (40,336 patients) on Google Colab with GPU-accelerated XGBoost:
+1. Ensure your PhysioNet 2019 dataset is on Google Drive under `MyDrive/caretrajectory_dataset/archive/` (or `archive.zip`).
+2. Open [notebooks/caretrajectory_colab.ipynb](notebooks/caretrajectory_colab.ipynb) in Google Colab and switch runtime to **T4 GPU** (`Runtime -> Change runtime type -> T4 GPU`).
+3. If the repository is private, add your GitHub PAT as `GITHUB_TOKEN` in Colab Secrets.
+4. Run the cells in order: the notebook mounts Drive, verifies GPU/disk/RAM, clones the repo, installs `requirements.txt`, runs unit tests (stopping on failure), copies & flattens PhysioNet 2019 onto fast local `/content` disk, restores any prior checkpoints from Drive, executes the 200-file trial, full Set A+B (`--xgb_device cuda`), and `--cross_hospital` runs, and syncs artifacts back to `MyDrive/caretrajectory_outputs`.
+
+### 6. Run Automated Test Suite
 To verify zero lookahead leakage, patient boundary isolation, and clinical calculations:
 ```bash
 python -m unittest tests/test_features.py

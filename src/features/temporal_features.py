@@ -56,6 +56,7 @@ class TemporalFeatureExtractor:
         patient_id_col: str = "patient_id",
         time_col: str = "ICULOS",
         target_col: str = "SepsisLabel",
+        passthrough_cols: Optional[List[str]] = None,
     ):
         self.windows_hours = windows_hours or [6, 12, 24]
         self.aggregations = aggregations or ["mean", "min", "max", "std"]
@@ -82,6 +83,11 @@ class TemporalFeatureExtractor:
         self.patient_id_col = patient_id_col
         self.time_col = time_col
         self.target_col = target_col
+        self.passthrough_cols = (
+            list(passthrough_cols)
+            if passthrough_cols is not None
+            else ["hospital_source"]
+        )
         
         # Track feature column names after extraction
         self.feature_names_: List[str] = []
@@ -100,15 +106,21 @@ class TemporalFeatureExtractor:
         n_rows = len(p_df)
         features_dict: Dict[str, Union[pd.Series, np.ndarray]] = {}
 
-        # 1. Preserve Identifiers & Target (if present)
-        for col in [self.patient_id_col, self.time_col, self.target_col]:
+        # 1. Preserve Identifiers, Target & Passthrough Metadata (if present)
+        id_and_meta_cols = [self.patient_id_col, self.time_col, self.target_col]
+        for col in self.passthrough_cols:
+            if col not in id_and_meta_cols:
+                id_and_meta_cols.append(col)
+
+        for col in id_and_meta_cols:
             if col in p_df.columns:
-                features_dict[col] = p_df[col].values
+                features_dict[col] = p_df[col].to_numpy()
 
         # 2. Preserve Demographics (static / time-invariant per stay)
+        skip_demo = {self.patient_id_col, self.time_col, self.target_col} | set(self.passthrough_cols)
         for col in self.demographic_columns:
-            if col in p_df.columns:
-                features_dict[col] = p_df[col].astype(np.float32).values
+            if col in p_df.columns and col not in skip_demo:
+                features_dict[col] = p_df[col].astype(np.float32).to_numpy()
 
         # 3. Clinical Risk Indices & Physiological Derivations
         if self.include_clinical_scores:
@@ -191,7 +203,7 @@ class TemporalFeatureExtractor:
                 if col in time_series_cols:
                     elapsed = np.zeros(n_rows, dtype=np.float32)
                     counter = 0.0
-                    col_vals = p_df[col].values
+                    col_vals = p_df[col].to_numpy(dtype=np.float32, na_value=np.nan)
                     for i in range(n_rows):
                         if not np.isnan(col_vals[i]):
                             counter = 0.0
@@ -230,8 +242,8 @@ class TemporalFeatureExtractor:
             logger.info("No patient_id column detected. Processing as a single trajectory...")
             transformed_df = self._extract_single_patient(df)
 
-        # Cache feature column list (excluding identifiers and target)
-        exclude_cols = {self.patient_id_col, self.time_col, self.target_col}
+        # Cache feature column list (excluding identifiers, target, and passthrough metadata)
+        exclude_cols = {self.patient_id_col, self.time_col, self.target_col} | set(self.passthrough_cols)
         self.feature_names_ = [c for c in transformed_df.columns if c not in exclude_cols]
         
         # Optimize memory footprint by downcasting float64 to float32

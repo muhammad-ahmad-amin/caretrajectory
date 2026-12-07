@@ -15,6 +15,9 @@ data:
   processed_dir: "data_processed"
   raw_file_format: "psv"
   chunk_size: 500  # Number of patient files to process per chunk for memory control
+  expected_counts:
+    training_setA: 20336
+    training_setB: 20000
 
 features:
   # Multi-horizon temporal windows (in hours)
@@ -100,6 +103,7 @@ models:
     subsample: 0.8
     colsample_bytree: 0.8
     tree_method: "hist"
+    device: "cpu"
     eval_metric: "aucpr"
     early_stopping_rounds: 30
     random_state: 42
