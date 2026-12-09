@@ -111,9 +111,10 @@ class TestColabNotebook(unittest.TestCase):
         for bad in ["C:\\", "C:/", "Users\\PMLS", "Users/PMLS", "Desktop\\ML Project", "Desktop/ML Project"]:
             self.assertNotIn(bad, full_text, f"Found hardcoded local/Windows path {bad!r}")
 
-        # Default RUN_MODE must be 'trial', never 'all'
+        # Default RUN_MODE must never be 'all' (uses 'full_and_cross' or 'trial')
         config_src = {c["id"]: c["source"] for c in self.nb["cells"]}["ct-02-config-code"]
-        self.assertIn("RUN_MODE = 'trial'", config_src)
+        self.assertIn("RUN_MODE = 'full_and_cross'", config_src)
+        self.assertNotIn("RUN_MODE = 'all'", config_src)
 
     def test_committed_notebook_matches_generator(self):
         expected_text = render_notebook_text()

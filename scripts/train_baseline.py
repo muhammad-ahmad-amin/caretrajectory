@@ -780,6 +780,9 @@ def load_or_extract_features_with_checkpoints(
     features_code_hash: Optional[str] = None,
 ) -> pd.DataFrame:
 
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     def _track_ram() -> float:
         ram_mb = get_process_ram_mb()
         if peak_ram_tracker is not None:
@@ -835,6 +838,7 @@ def load_or_extract_features_with_checkpoints(
         )
 
         ram_mb = _track_ram()
+        pa.default_memory_pool().release_unused()
         logger.info(
             f"Loaded feature matrix: "
             f"{feature_df.shape[0]:,} rows, "
@@ -911,7 +915,6 @@ def load_or_extract_features_with_checkpoints(
     chunk_paths: List[Path] = []
 
     from tqdm import tqdm
-    import pyarrow.parquet as pq
 
     for idx, chunk in enumerate(
         tqdm(
@@ -961,6 +964,7 @@ def load_or_extract_features_with_checkpoints(
         gc.collect()
 
         ram_mb = _track_ram()
+        pa.default_memory_pool().release_unused()
         logger.info(
             f"Checkpoint saved: "
             f"{chunk_file.name} "
@@ -998,6 +1002,7 @@ def load_or_extract_features_with_checkpoints(
             writer.close()
 
     gc.collect()
+    pa.default_memory_pool().release_unused()
 
     logger.info(
         f"Master feature cache saved to: "
@@ -1008,7 +1013,9 @@ def load_or_extract_features_with_checkpoints(
         encoding="utf-8",
     )
 
-    return pd.read_parquet(processed_features_path)
+    df_out = pd.read_parquet(processed_features_path)
+    pa.default_memory_pool().release_unused()
+    return df_out
 
 
 # ==============================================================================
@@ -1232,6 +1239,8 @@ def _fit_xgb_quantile_dmatrix(
             del dval
         gc.collect()
 
+    # Switch booster inference context to CPU before predicting on host DataFrames
+    booster.set_param({"device": "cpu"})
     clf = xgb.XGBClassifier(
         n_estimators=n_estimators,
         learning_rate=train_params["learning_rate"],

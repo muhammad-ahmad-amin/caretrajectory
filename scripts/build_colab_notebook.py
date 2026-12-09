@@ -87,8 +87,8 @@ def _cell_specs() -> List[Tuple[str, str, str]]:
             "markdown",
             "## Step 2: Configuration\n"
             "Set repository, Google Drive dataset/output paths, and run parameters. "
-            "`RUN_MODE` defaults to `'trial'` (`MAX_FILES = 2000` so validation/test include sufficient septic cases); "
-            "change `RUN_MODE` to `'full'`, `'cross_hospital'`, or `'all'` once the trial passes.",
+            "`RUN_MODE` defaults to `'full_and_cross'` (runs **Full Cohort** + **Cross-Hospital** reusing the full master feature cache); "
+            "switch to `'trial'` for a quick `MAX_FILES = 2000` pass or `'full'` for Set A+B only.",
         ),
         (
             "ct-02-config-code",
@@ -112,7 +112,7 @@ def _cell_specs() -> List[Tuple[str, str, str]]:
             "EXPECTED_B = 20000\n"
             "SYNC_MASTER_CACHE = True\n"
             "BACKGROUND_SYNC_INTERVAL_SEC = 300\n"
-            "RUN_MODE = 'trial'  # Options: 'trial', 'full', 'cross_hospital', 'all'\n\n"
+            "RUN_MODE = 'full_and_cross'  # Options: 'trial', 'full', 'cross_hospital', 'full_and_cross', 'all'\n\n"
             "if not Path(DRIVE_ZIP).exists() and not Path(DRIVE_UNZIPPED_FALLBACK).exists():\n"
             "    parent = Path(DRIVE_DATA_DIR) if Path(DRIVE_DATA_DIR).exists() else Path(DRIVE_DATA_DIR).parent\n"
             "    listing = sorted(p.name for p in parent.iterdir()) if parent.exists() else ['<missing parent>']\n"
@@ -630,7 +630,7 @@ def _cell_specs() -> List[Tuple[str, str, str]]:
             "import sys\n"
             "import time\n"
             "from pathlib import Path\n\n"
-            "if RUN_MODE in ('full', 'all'):\n"
+            "if RUN_MODE in ('full', 'full_and_cross', 'all'):\n"
             "    t0 = time.perf_counter()\n"
             "    full_proc = Path(REPO_DIR) / 'data_processed' / 'full'\n"
             "    full_chk = full_proc / 'checkpoints'\n"
@@ -679,7 +679,7 @@ def _cell_specs() -> List[Tuple[str, str, str]]:
             "import sys\n"
             "import time\n"
             "from pathlib import Path\n\n"
-            "if RUN_MODE in ('cross_hospital', 'all'):\n"
+            "if RUN_MODE in ('cross_hospital', 'full_and_cross', 'all'):\n"
             "    t0 = time.perf_counter()\n"
             "    cross_proc = Path(REPO_DIR) / 'data_processed' / 'cross_hospital'\n"
             "    cross_chk = cross_proc / 'checkpoints'\n"
