@@ -73,24 +73,24 @@ def compute_physionet_utility(
     """
     Computes the official time-shifted PhysioNet 2019 Clinical Utility Score.
 
-    For each patient with at least one positive label, let t_sepsis be the
-    patient's first sepsis hour (earliest time where SepsisLabel == 1), and let
-    dt = t - t_sepsis:
-      - Positive prediction (pred == 1):
-          * dt < dt_early (-12): fp_penalty (-0.05)
-          * dt_early <= dt <= dt_optimal (-12 to -6): linear ramp 0.0 -> max_tp_reward (1.0)
-          * dt_optimal < dt <= dt_late (-6 to +3): linear decay max_tp_reward (1.0) -> 0.0
-          * dt > dt_late (+3): 0.0
-      - Negative prediction (pred == 0):
-          * dt < dt_optimal (-6): 0.0
-          * dt_optimal <= dt <= dt_late (-6 to +3): linear decay 0.0 -> min_fn_penalty (-2.0)
-          * dt > dt_late (+3): 0.0
+    Ported directly from PhysioNet/CinC Challenge 2019 `evaluate_sepsis_score.py`
+    (BSD 2-Clause License, Copyright (c) 2019, PhysioNet).
 
-    For non-septic patients (all SepsisLabel == 0):
-      - pred == 1: fp_penalty (-0.05)
-      - pred == 0: 0.0
+    In PhysioNet 2019, `SepsisLabel` is already shifted 6 hours ahead of clinical
+    onset, so for a septic patient sorted chronologically (`t = 0 .. n-1`),
+    the official scorer anchors `t_sepsis` as:
+        t_sepsis = np.argmax(p_true) - dt_optimal   (i.e. first_pos_idx + 6)
+    With `dt = t - t_sepsis`:
+      - Non-septic patient: pred == 1 incurs `fp_penalty` (-0.05); pred == 0 earns 0.0.
+      - Septic patient:
+          * TP (`pred == 1`, `dt <= dt_optimal`): `max(m_1 * dt + b_1, fp_penalty)`
+            ramping linearly from 0.0 at `dt_early` (-12) to `max_tp_reward` (+1.0) at `dt_optimal` (-6),
+            clamped at `fp_penalty` (-0.05) before `dt_early`.
+          * TP (`pred == 1`, `dt_optimal < dt <= dt_late`): linear decay from +1.0 to 0.0 at `dt_late` (+3).
+          * FN (`pred == 0`, `dt_optimal < dt <= dt_late`): linear decay from 0.0 to `min_fn_penalty` (-2.0).
+          * `dt > dt_late` (+3): 0.0 regardless of prediction.
 
-    Normalized across the cohort as:
+    Normalized across the whole dataset as:
         U_norm = (U_observed - U_inaction) / (U_perfect - U_inaction)
     """
     y_true_arr = np.asarray(y_true, dtype=np.int32)
@@ -106,6 +106,13 @@ def compute_physionet_utility(
 
     y_pred_arr = (y_prob_arr >= threshold).astype(np.int32)
 
+    m_1 = float(max_tp_reward) / float(dt_optimal - dt_early)
+    b_1 = -m_1 * float(dt_early)
+    m_2 = float(-max_tp_reward) / float(dt_late - dt_optimal)
+    b_2 = -m_2 * float(dt_late)
+    m_3 = float(min_fn_penalty) / float(dt_late - dt_optimal)
+    b_3 = -m_3 * float(dt_optimal)
+
     u_observed = 0.0
     u_inaction = 0.0
     u_perfect = 0.0
@@ -117,36 +124,38 @@ def compute_physionet_utility(
     patient_groups = np.split(order, split_starts[1:])
 
     for idx in patient_groups:
-        p_true = y_true_arr[idx]
-        p_pred = y_pred_arr[idx]
-        p_time = time_arr[idx]
+        # Sort each patient's rows chronologically by `times` so row index `t` matches ICU time order
+        time_order = np.argsort(time_arr[idx], kind="mergesort")
+        ordered_idx = idx[time_order]
+        p_true = y_true_arr[ordered_idx]
+        p_pred = y_pred_arr[ordered_idx]
+        num_rows = len(p_true)
 
-        pos_mask = p_true == 1
-        if not np.any(pos_mask):
-            # Non-septic patient: only false positives incur a penalty
-            u_tp = np.full(len(idx), fp_penalty, dtype=np.float64)
-            u_fn = np.zeros(len(idx), dtype=np.float64)
+        if not np.any(p_true == 1):
+            u_tp = np.full(num_rows, float(fp_penalty), dtype=np.float64)
+            u_fn = np.zeros(num_rows, dtype=np.float64)
+            best_pred = np.zeros(num_rows, dtype=np.int32)
         else:
-            t_sepsis = float(np.min(p_time[pos_mask]))
-            dt = p_time - t_sepsis
+            # Official rule: t_sepsis = argmax(labels) - dt_optimal (with dt_optimal=-6 => first_pos + 6)
+            t_sepsis = int(np.argmax(p_true == 1)) - int(dt_optimal)
+            t = np.arange(num_rows, dtype=np.float64)
+            dt = t - float(t_sepsis)
 
-            u_tp = np.zeros(len(idx), dtype=np.float64)
-            u_fn = np.zeros(len(idx), dtype=np.float64)
+            u_tp = np.zeros(num_rows, dtype=np.float64)
+            u_fn = np.zeros(num_rows, dtype=np.float64)
 
-            too_early = dt < dt_early
-            ramp_up = (dt >= dt_early) & (dt <= dt_optimal)
-            ramp_down = (dt > dt_optimal) & (dt <= dt_late)
+            early_or_opt = dt <= dt_optimal
+            late_window = (dt > dt_optimal) & (dt <= dt_late)
 
-            u_tp[too_early] = fp_penalty
-            u_tp[ramp_up] = max_tp_reward * (dt[ramp_up] - dt_early) / float(dt_optimal - dt_early)
-            u_tp[ramp_down] = max_tp_reward * (dt_late - dt[ramp_down]) / float(dt_late - dt_optimal)
+            u_tp[early_or_opt] = np.maximum(m_1 * dt[early_or_opt] + b_1, float(fp_penalty))
+            u_tp[late_window] = m_2 * dt[late_window] + b_2
+            u_fn[late_window] = m_3 * dt[late_window] + b_3
 
-            fn_window = (dt >= dt_optimal) & (dt <= dt_late)
-            u_fn[fn_window] = min_fn_penalty * (dt[fn_window] - dt_optimal) / float(dt_late - dt_optimal)
+            best_pred = ((t >= (t_sepsis + dt_early)) & (t <= (t_sepsis + dt_late))).astype(np.int32)
 
         u_observed += float(np.sum(np.where(p_pred == 1, u_tp, u_fn)))
         u_inaction += float(np.sum(u_fn))
-        u_perfect += float(np.sum(np.maximum(u_tp, u_fn)))
+        u_perfect += float(np.sum(np.where(best_pred == 1, u_tp, u_fn)))
 
     denom = u_perfect - u_inaction
     if denom <= 0.0:

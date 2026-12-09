@@ -62,6 +62,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "max_iter": 1000,
             "class_weight": "balanced",
             "random_state": 42,
+            "max_train_rows": 250000,
         },
         "xgboost": {
             "n_estimators": 300,
@@ -75,6 +76,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "early_stopping_rounds": 30,
             "random_state": 42,
             "n_jobs": -1,
+            "max_train_rows": None,
         },
     },
     "evaluation": {

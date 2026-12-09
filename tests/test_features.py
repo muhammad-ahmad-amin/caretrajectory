@@ -49,10 +49,14 @@ from src.evaluation.metrics import (
 )
 from scripts.train_baseline import (
     compute_feature_config_hash,
+    compute_features_code_hash,
     discover_patient_files,
+    estimate_training_ram_mb,
     load_or_extract_features_with_checkpoints,
     resolve_xgb_device,
+    subsample_keep_all_positives,
     train_and_evaluate_baselines,
+    validate_cache_manifest,
     validate_dataset_counts,
 )
 
@@ -484,6 +488,167 @@ class TestEvaluationSuite(unittest.TestCase):
             )
             self.assertEqual(len(df2), 31)
 
+    def test_manifest_git_commit_tolerant_and_features_code_hash_sensitive(self):
+        """git_commit / src/evaluation / scripts edits must NOT invalidate cache; src/features edits MUST."""
+        import json
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            set_a = tmp / "training_setA"
+            set_b = tmp / "training_setB"
+            set_a.mkdir()
+            set_b.mkdir()
+            rows = [
+                "HR|O2Sat|Temp|SBP|MAP|DBP|Resp|Age|Gender|ICULOS|SepsisLabel",
+                *[f"{80+t}|98|37.0|120|85|70|16|60|1|{t}|0" for t in range(1, 6)],
+            ]
+            (set_a / "p000001.psv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+            (set_b / "p000002.psv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            ext = TemporalFeatureExtractor(windows_hours=[3], delta_hours=[1])
+            chk_dir = tmp / "proc" / "checkpoints"
+            master_path = tmp / "proc" / "master.parquet"
+            fhash = compute_feature_config_hash({"windows_hours": [3]}, "patient_id", "ICULOS", "SepsisLabel")
+
+            # Hash of real src/features does not depend on src/evaluation or scripts
+            real_feat_dir = Path(__file__).resolve().parent.parent / "src" / "features"
+            real_hash_before = compute_features_code_hash(real_feat_dir)
+
+            # Copy src/features/*.py to temp dir so we can mutate safely
+            tmp_feat_dir = tmp / "features_copy"
+            tmp_feat_dir.mkdir()
+            for p in real_feat_dir.glob("*.py"):
+                (tmp_feat_dir / p.name).write_bytes(p.read_bytes())
+            self.assertEqual(compute_features_code_hash(tmp_feat_dir), real_hash_before)
+
+            load_or_extract_features_with_checkpoints(
+                extractor=ext,
+                data_sources=[set_a, set_b],
+                processed_features_path=master_path,
+                checkpoint_dir=chk_dir,
+                chunk_size=1,
+                seed=42,
+                feature_config_hash=fhash,
+                git_commit="commit_aaa",
+                expected_counts={"training_setA": 1, "training_setB": 1},
+                features_code_hash=compute_features_code_hash(tmp_feat_dir),
+            )
+
+            # Changing git_commit or editing src/evaluation or scripts leaves features_code_hash intact -> resume works
+            df_resumed = load_or_extract_features_with_checkpoints(
+                extractor=ext,
+                data_sources=[set_a, set_b],
+                processed_features_path=master_path,
+                checkpoint_dir=chk_dir,
+                chunk_size=1,
+                seed=42,
+                feature_config_hash=fhash,
+                git_commit="commit_bbb",
+                expected_counts={"training_setA": 1, "training_setB": 1},
+                features_code_hash=compute_features_code_hash(tmp_feat_dir),
+            )
+            self.assertEqual(len(df_resumed), 10)
+            manifest_data = json.loads(master_path.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest_data["git_commit"], "commit_aaa")
+
+            # Mutating a file in src/features invalidates both master cache and checkpoints
+            tf_copy = tmp_feat_dir / "temporal_features.py"
+            tf_copy.write_text(tf_copy.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx_feat:
+                load_or_extract_features_with_checkpoints(
+                    extractor=ext,
+                    data_sources=[set_a, set_b],
+                    processed_features_path=master_path,
+                    checkpoint_dir=chk_dir,
+                    chunk_size=1,
+                    seed=42,
+                    feature_config_hash=fhash,
+                    git_commit="commit_bbb",
+                    expected_counts={"training_setA": 1, "training_setB": 1},
+                    features_code_hash=compute_features_code_hash(tmp_feat_dir),
+                )
+            self.assertIn("features_code_hash", str(ctx_feat.exception))
+
+    def test_subsample_keep_all_positives_and_ram_guard(self):
+        """Row guard keeps 100% of positive rows; RAM guard raises MemoryError before allocation."""
+        indices = np.arange(1000)
+        y = np.zeros(1000, dtype=np.int32)
+        y[[5, 50, 200, 450, 900]] = 1  # 5 positives
+        rng = np.random.default_rng(42)
+
+        sub = subsample_keep_all_positives(indices, y, max_rows=100, rng=rng)
+        self.assertEqual(len(sub), 100)
+        self.assertEqual(int(np.sum(y[sub] == 1)), 5)
+        self.assertTrue(set([5, 50, 200, 450, 900]).issubset(set(sub.tolist())))
+
+        # Uncapped preserves all indices
+        sub_all = subsample_keep_all_positives(indices, y, max_rows=None, rng=rng)
+        self.assertEqual(len(sub_all), 1000)
+
+        # RAM guard fails cleanly when cap exceeded
+        with self.assertRaises(MemoryError):
+            estimate_training_ram_mb(
+                stage="TestXGB",
+                current_rss_mb=500.0,
+                n_train=1_000_000,
+                n_val=200_000,
+                n_features=200,
+                multiplier=1.6,
+                ram_limit_mb=600.0,
+            )
+
+    def test_splits_and_prediction_parquets_saved_and_reused(self):
+        """Pipeline writes splits.json + predictions_<model>_{val,test}.parquet and honors --splits_path."""
+        import json
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            rep1 = tmp / "run1" / "rep"
+            res1 = train_and_evaluate_baselines(
+                use_synthetic=True,
+                n_synthetic_patients=60,
+                processed_dir=tmp / "run1" / "proc",
+                reports_dir=rep1,
+                figures_dir=rep1 / "figures",
+                models_dir=tmp / "run1" / "models",
+                xgb_max_train_rows=200,
+                lr_max_train_rows=150,
+                seed=42,
+            )
+            self.assertIn("XGBoost", res1)
+            splits_file = rep1 / "splits.json"
+            self.assertTrue(splits_file.exists())
+            splits_obj = json.loads(splits_file.read_text(encoding="utf-8"))
+            self.assertEqual(splits_obj["seed"], 42)
+            self.assertGreater(len(splits_obj["train_patient_ids"]), 0)
+            self.assertGreater(len(splits_obj["val_patient_ids"]), 0)
+            self.assertGreater(len(splits_obj["test_patient_ids"]), 0)
+
+            expected_cols = ["patient_id", "ICULOS", "SepsisLabel", "prob", "hospital_source"]
+            for slug in ("xgboost", "logistic_regression"):
+                for part in ("val", "test"):
+                    pq = rep1 / f"predictions_{slug}_{part}.parquet"
+                    self.assertTrue(pq.exists(), f"Missing {pq}")
+                    df_pq = pd.read_parquet(pq)
+                    self.assertEqual(list(df_pq.columns), expected_cols)
+
+            # Reuse splits.json even with a different seed
+            rep2 = tmp / "run2" / "rep"
+            train_and_evaluate_baselines(
+                use_synthetic=True,
+                n_synthetic_patients=60,
+                processed_dir=tmp / "run2" / "proc",
+                reports_dir=rep2,
+                figures_dir=rep2 / "figures",
+                models_dir=tmp / "run2" / "models",
+                splits_path=splits_file,
+                seed=99,
+            )
+            splits_obj2 = json.loads((rep2 / "splits.json").read_text(encoding="utf-8"))
+            self.assertEqual(splits_obj2["train_patient_ids"], splits_obj["train_patient_ids"])
+            self.assertEqual(splits_obj2["val_patient_ids"], splits_obj["val_patient_ids"])
+            self.assertEqual(splits_obj2["test_patient_ids"], splits_obj["test_patient_ids"])
+
     def test_max_files_samples_both_hospitals_and_trial_fallback_flag(self):
         """max_files must interleave sources; allow_single_class_fallback enables trial fallback."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -534,61 +699,162 @@ class TestEvaluationSuite(unittest.TestCase):
 
     def test_official_physionet_utility_hand_computed(self):
         """
-        Hand-computed test of official time-shifted PhysioNet 2019 utility:
-        - Patient p1 has 20 hours (t=1..20), first sepsis hour t_sepsis=15.
-        - Optimal hour is t=9 (6h before t_sepsis), earning max TP reward +1.0.
-        - Early window t=3..9 ramps 0 -> +1.0 (sum=3.5); late window t=10..18 decays -> 0 (sum=4.0).
+        Hand-computed test of official PhysioNet 2019 time-shifted utility:
+        - Official scorer defines t_sepsis = np.argmax(SepsisLabel) - dt_optimal
+          (i.e. first positive index + 6h).
+        - For 24 hours (t=0..23, ICULOS=1..24) with y_true = [0]*14 + [1]*10:
+          first_pos_idx = 14 => t_sepsis = 20 (0-based).
+        - Optimal hour is t=14 (dt=-6, ICULOS=15), earning max TP reward +1.0.
+        - Early window t=8..14 ramps 0 -> +1.0 (sum=3.5); late window t=15..23 decays -> 0 (sum=4.0).
         - U_perfect = 7.5; U_inaction = sum_{k=0..9}(-2*k/9) = -10.0; denom = 17.5.
         """
-        times = np.arange(1, 21, dtype=np.float32)
-        pids = np.array(["p1"] * 20)
-        y_true = np.array([0] * 14 + [1] * 6, dtype=np.int32)
+        times = np.arange(1, 25, dtype=np.float32)
+        pids = np.array(["p1"] * 24)
+        y_true = np.array([0] * 14 + [1] * 10, dtype=np.int32)
 
         # 1. All-zero prediction matches inaction -> 0.0
         self.assertAlmostEqual(
-            compute_physionet_utility(y_true, np.zeros(20), pids, times, threshold=0.5),
+            compute_physionet_utility(y_true, np.zeros(24), pids, times, threshold=0.5),
             0.0,
             places=6,
         )
 
-        # 2. Optimal action (1 on t=3..18, 0 elsewhere) -> 1.0
-        perfect_probs = np.where((times >= 3) & (times <= 18), 0.9, 0.1)
+        # 2. Optimal action (1 on t=8..23, i.e., ICULOS=9..24; 0 elsewhere) -> 1.0
+        perfect_probs = np.where((times >= 9) & (times <= 24), 0.9, 0.1)
         self.assertAlmostEqual(
             compute_physionet_utility(y_true, perfect_probs, pids, times, threshold=0.5),
             1.0,
             places=6,
         )
 
-        # 3. Single prediction exactly 6h before t_sepsis (t=9, dt=-6) -> +1.0 over U_inaction
-        probs_6h = np.zeros(20)
-        probs_6h[8] = 0.9  # time=9 (t_sepsis - 6)
-        u_6h = compute_physionet_utility(y_true, probs_6h, pids, times, threshold=0.5)
-        self.assertAlmostEqual(u_6h, 1.0 / 17.5, places=6)
+        # 3. Single prediction at optimal hour t=14 (ICULOS=15, dt=-6) -> +1.0 over U_inaction
+        probs_opt = np.zeros(24)
+        probs_opt[14] = 0.9
+        u_opt = compute_physionet_utility(y_true, probs_opt, pids, times, threshold=0.5)
+        self.assertAlmostEqual(u_opt, 1.0 / 17.5, places=6)
 
-        # 4. Single prediction 9h before t_sepsis (t=6, dt=-9) -> +0.5 over U_inaction
-        probs_9h = np.zeros(20)
-        probs_9h[5] = 0.9  # time=6 (t_sepsis - 9)
+        # 4. Single prediction 9h before t_sepsis (t=11, ICULOS=12, dt=-9) -> +0.5 over U_inaction
+        probs_9h = np.zeros(24)
+        probs_9h[11] = 0.9
         u_9h = compute_physionet_utility(y_true, probs_9h, pids, times, threshold=0.5)
         self.assertAlmostEqual(u_9h, 0.5 / 17.5, places=6)
-        self.assertGreater(u_6h, u_9h)
+        self.assertGreater(u_opt, u_9h)
 
-        # 5. Adding a non-septic patient p2 with 1 false positive (-0.05) reduces utility by 0.05/17.5
-        pids_both = np.array(["p1"] * 20 + ["p2"] * 4)
+        # 5. Prediction before dt_early (t=7, dt=-13) incurs FP penalty -0.05
+        probs_early = np.zeros(24)
+        probs_early[7] = 0.9
+        u_early = compute_physionet_utility(y_true, probs_early, pids, times, threshold=0.5)
+        self.assertAlmostEqual(u_early, -0.05 / 17.5, places=6)
+
+        # 6. Adding a non-septic patient p2 with 1 false positive (-0.05) reduces utility by 0.05/17.5
+        pids_both = np.array(["p1"] * 24 + ["p2"] * 4)
         times_both = np.concatenate([times, np.arange(1, 5, dtype=np.float32)])
         y_true_both = np.concatenate([y_true, np.zeros(4, dtype=np.int32)])
-        probs_both = np.concatenate([probs_6h, np.array([0.9, 0.1, 0.1, 0.1])])
+        probs_both = np.concatenate([probs_opt, np.array([0.9, 0.1, 0.1, 0.1])])
         u_with_fp = compute_physionet_utility(
             y_true_both, probs_both, pids_both, times_both, threshold=0.5
         )
         self.assertAlmostEqual(u_with_fp, (1.0 - 0.05) / 17.5, places=6)
 
-        # 6. Row shuffling must not change patient-grouped official utility
+        # 7. Row shuffling must not change patient-grouped official utility
         rng = np.random.default_rng(123)
         perm = rng.permutation(len(pids_both))
         u_shuffled = compute_physionet_utility(
             y_true_both[perm], probs_both[perm], pids_both[perm], times_both[perm], threshold=0.5
         )
         self.assertAlmostEqual(u_shuffled, u_with_fp, places=6)
+
+    def test_physionet_utility_matches_official_reference(self):
+        """Compare compute_physionet_utility directly against verbatim PhysioNet 2019 scorer logic."""
+
+        def _official_compute_prediction_utility(labels, predictions, dt_early=-12, dt_optimal=-6, dt_late=3,
+                                                 max_u_tp=1, min_u_fn=-2, u_fp=-0.05, u_tn=0):
+            if np.any(labels):
+                is_septic = True
+                t_sepsis = int(np.argmax(labels)) - int(dt_optimal)
+            else:
+                is_septic = False
+                t_sepsis = float("inf")
+            n = len(labels)
+            best_predictions = np.zeros(n)
+            if is_septic:
+                best_predictions[max(0, int(t_sepsis + dt_early)):min(int(t_sepsis + dt_late + 1), n)] = 1
+            m_1 = float(max_u_tp) / float(dt_optimal - dt_early)
+            b_1 = -m_1 * dt_early
+            m_2 = float(-max_u_tp) / float(dt_late - dt_optimal)
+            b_2 = -m_2 * dt_late
+            m_3 = float(min_u_fn) / float(dt_late - dt_optimal)
+            b_3 = -m_3 * dt_optimal
+            num_rows = len(labels)
+            observed_utilities = np.zeros(num_rows)
+            best_utilities = np.zeros(num_rows)
+            inaction_utilities = np.zeros(num_rows)
+            for t in range(num_rows):
+                if predictions[t] == 0:
+                    inaction_utility = 0
+                    observed_utility = 0
+                else:
+                    inaction_utility = 0
+                    observed_utility = 0
+                if t <= t_sepsis + dt_late:
+                    if is_septic and predictions[t]:
+                        if t <= t_sepsis + dt_optimal:
+                            observed_utility = max(m_1 * (t - t_sepsis) + b_1, u_fp)
+                        elif t <= t_sepsis + dt_late:
+                            observed_utility = m_2 * (t - t_sepsis) + b_2
+                    elif not is_septic and predictions[t]:
+                        observed_utility = u_fp
+                    elif is_septic and not predictions[t]:
+                        if t <= t_sepsis + dt_optimal:
+                            inaction_utility = 0
+                            observed_utility = 0
+                        elif t <= t_sepsis + dt_late:
+                            inaction_utility = m_3 * (t - t_sepsis) + b_3
+                            observed_utility = m_3 * (t - t_sepsis) + b_3
+                    # Recompute inaction and best literally like evaluate_sepsis_score.py
+                    inaction_utility = 0
+                    if is_septic and t > t_sepsis + dt_optimal and t <= t_sepsis + dt_late:
+                        inaction_utility = m_3 * (t - t_sepsis) + b_3
+                    if is_septic and best_predictions[t]:
+                        if t <= t_sepsis + dt_optimal:
+                            best_utility = max(m_1 * (t - t_sepsis) + b_1, u_fp)
+                        elif t <= t_sepsis + dt_late:
+                            best_utility = m_2 * (t - t_sepsis) + b_2
+                    else:
+                        best_utility = inaction_utility
+                else:
+                    best_utility = 0
+                    inaction_utility = 0
+                    observed_utility = 0
+                observed_utilities[t] = observed_utility
+                inaction_utilities[t] = inaction_utility
+                best_utilities[t] = best_utility
+            return inaction_utilities, observed_utilities, best_utilities
+
+        # 4 diverse patients: standard septic, sepsis on hour 0, short septic at tail, non-septic
+        patients = [
+            (np.array([0]*14 + [1]*10), np.array([0]*10 + [1]*6 + [0]*8)),
+            (np.array([1]*12), np.array([0]*3 + [1]*9)),
+            (np.array([0]*5 + [1]*2), np.array([1]*7)),
+            (np.zeros(18, dtype=np.int32), np.array([0, 1, 0, 0, 1] + [0]*13)),
+        ]
+        u_inact, u_obs, u_best = 0.0, 0.0, 0.0
+        pids, times, ys, probs = [], [], [], []
+        for idx, (lbl, pred) in enumerate(patients):
+            inact, obs, best = _official_compute_prediction_utility(lbl, pred)
+            u_inact += float(np.sum(inact))
+            u_obs += float(np.sum(obs))
+            u_best += float(np.sum(best))
+            pids.extend([f"ref_{idx}"] * len(lbl))
+            times.extend(list(range(1, len(lbl) + 1)))
+            ys.extend(lbl.tolist())
+            probs.extend(np.where(pred == 1, 0.85, 0.15).tolist())
+
+        ref_score = (u_obs - u_inact) / (u_best - u_inact)
+        our_score = compute_physionet_utility(
+            np.array(ys), np.array(probs), np.array(pids), np.array(times), threshold=0.5
+        )
+        self.assertAlmostEqual(our_score, ref_score, places=10)
 
 
 class TestConfigWiring(unittest.TestCase):

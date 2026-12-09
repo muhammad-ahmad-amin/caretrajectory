@@ -113,6 +113,20 @@ def compute_file_fingerprint(all_files: List[Tuple[Path, str]]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def compute_features_code_hash(features_dir: Optional[Path] = None) -> str:
+    """Computes deterministic SHA-256 over all *.py source files in src/features/."""
+    target_dir = features_dir or (Path(__file__).resolve().parent.parent / "src" / "features")
+    if not target_dir.exists():
+        return "missing"
+    hasher = hashlib.sha256()
+    for py_path in sorted(target_dir.glob("*.py")):
+        hasher.update(py_path.name.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(py_path.read_bytes())
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
 def parse_expected_counts(
     raw_items: Optional[List[str]],
     config_defaults: Optional[Dict[str, int]] = None,
@@ -145,6 +159,7 @@ def build_cache_manifest(
     feature_config_hash: str,
     code_version: str,
     git_commit: str,
+    features_code_hash: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Builds compatibility manifest dictionary for checkpoint and master caches."""
     return {
@@ -155,6 +170,7 @@ def build_cache_manifest(
         "counts_per_hospital": counts,
         "file_fingerprint": compute_file_fingerprint(all_files),
         "feature_config_hash": feature_config_hash,
+        "features_code_hash": features_code_hash if features_code_hash is not None else compute_features_code_hash(),
         "code_version": code_version,
         "git_commit": git_commit,
     }
@@ -183,6 +199,7 @@ def validate_cache_manifest(
         "file_count",
         "file_fingerprint",
         "feature_config_hash",
+        "features_code_hash",
     ]
     mismatches = [
         f"{k}: existing={existing.get(k)!r} vs current={expected.get(k)!r}"
@@ -196,9 +213,9 @@ def validate_cache_manifest(
         )
 
     if existing.get("git_commit") != expected.get("git_commit"):
-        logger.warning(
+        logger.info(
             f"{target_label} was created at git commit {existing.get('git_commit')!r} "
-            f"(current={expected.get('git_commit')!r}); compatible parameters match, resuming."
+            f"(current={expected.get('git_commit')!r}); features and config match, resuming."
         )
 
 
@@ -760,6 +777,7 @@ def load_or_extract_features_with_checkpoints(
     code_version: str = "1.0.0",
     git_commit: str = "unknown",
     expected_counts: Optional[Dict[str, int]] = None,
+    features_code_hash: Optional[str] = None,
 ) -> pd.DataFrame:
 
     def _track_ram() -> float:
@@ -786,6 +804,7 @@ def load_or_extract_features_with_checkpoints(
         feature_config_hash=feature_config_hash,
         code_version=code_version,
         git_commit=git_commit,
+        features_code_hash=features_code_hash,
     )
     master_manifest_path = processed_features_path.with_suffix(".manifest.json")
 
@@ -996,6 +1015,242 @@ def load_or_extract_features_with_checkpoints(
 # 3. Model Training Engine
 # ==============================================================================
 
+def _parse_max_train_rows(
+    cli_val: Optional[int],
+    cfg_val: Any,
+) -> Optional[int]:
+    """Resolves max_train_rows where None or <= 0 means uncapped."""
+    raw = cli_val if cli_val is not None else cfg_val
+    if raw is None:
+        return None
+    val = int(raw)
+    return None if val <= 0 else val
+
+
+def subsample_keep_all_positives(
+    indices: np.ndarray,
+    y: np.ndarray,
+    max_rows: Optional[int],
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """
+    Subsamples training row indices up to `max_rows` while keeping 100% of positive rows
+    and subsampling negative rows only. Returns sorted original indices.
+    """
+    if max_rows is None or len(indices) <= max_rows:
+        return indices
+
+    pos_idx = indices[y[indices] == 1]
+    neg_idx = indices[y[indices] != 1]
+
+    if len(pos_idx) >= max_rows:
+        logger.warning(
+            f"Positive training rows ({len(pos_idx):,}) already meet/exceed "
+            f"max_train_rows ({max_rows:,}); keeping all positive rows and 0 negative rows."
+        )
+        return np.sort(pos_idx)
+
+    n_neg_keep = min(len(neg_idx), max_rows - len(pos_idx))
+    chosen_neg = rng.choice(neg_idx, size=n_neg_keep, replace=False)
+    combined = np.concatenate([pos_idx, chosen_neg])
+    return np.sort(combined)
+
+
+def estimate_training_ram_mb(
+    stage: str,
+    current_rss_mb: float,
+    n_train: int,
+    n_val: int,
+    n_features: int,
+    multiplier: float = 1.8,
+    ram_limit_mb: Optional[float] = None,
+) -> Tuple[float, float, float]:
+    """
+    Estimates peak training RAM before dense slices/matrices are allocated and fails
+    with MemoryError if projected usage exceeds available system memory (or `ram_limit_mb`).
+    """
+    train_slice_mb = (float(n_train) * float(n_features) * 4.0) / (1024.0 * 1024.0)
+    val_slice_mb = (float(n_val) * float(n_features) * 4.0) / (1024.0 * 1024.0)
+    est_add_mb = (train_slice_mb + val_slice_mb) * float(multiplier)
+    est_peak_mb = current_rss_mb + est_add_mb
+    avail_mb = float(psutil.virtual_memory().available) / (1024.0 * 1024.0)
+
+    logger.info(
+        f"[{stage}] Estimated peak RAM: {est_peak_mb:.1f} MB "
+        f"(current RSS={current_rss_mb:.1f} MB, +{est_add_mb:.1f} MB working buffers, "
+        f"system available={avail_mb:.1f} MB)"
+    )
+
+    if ram_limit_mb is not None and est_peak_mb > ram_limit_mb:
+        raise MemoryError(
+            f"[{stage}] Estimated peak RAM ({est_peak_mb:.1f} MB) exceeds configured cap "
+            f"({ram_limit_mb:.1f} MB). Lower models.*.max_train_rows or chunk_size."
+        )
+
+    if est_add_mb > avail_mb * 0.90:
+        raise MemoryError(
+            f"[{stage}] Estimated additional working RAM ({est_add_mb:.1f} MB, projected peak "
+            f"{est_peak_mb:.1f} MB) exceeds 90% of available RAM ({avail_mb:.1f} MB). "
+            f"Set models.*.max_train_rows or reduce features/chunk_size to avoid kernel crash."
+        )
+
+    return est_peak_mb, est_add_mb, avail_mb
+
+
+def save_split_predictions(
+    reports_dir: Path,
+    model_slug: str,
+    split_name: str,
+    feature_matrix: pd.DataFrame,
+    split_indices: np.ndarray,
+    y_true: np.ndarray,
+    probs: np.ndarray,
+    patient_id_col: str,
+    time_col: str,
+) -> Path:
+    """
+    Saves per-row prediction artifact `predictions_<model>_<split>.parquet` with schema:
+    patient_id, ICULOS, SepsisLabel, prob, hospital_source.
+    """
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    if len(split_indices) == 0:
+        out_df = pd.DataFrame(
+            {
+                "patient_id": pd.Series(dtype="object"),
+                "ICULOS": pd.Series(dtype="float32"),
+                "SepsisLabel": pd.Series(dtype="int32"),
+                "prob": pd.Series(dtype="float32"),
+                "hospital_source": pd.Series(dtype="object"),
+            }
+        )
+    else:
+        sub = feature_matrix.iloc[split_indices]
+        hosp_vals = (
+            sub["hospital_source"].astype(str).to_numpy()
+            if "hospital_source" in sub.columns
+            else np.full(len(split_indices), "unknown", dtype=object)
+        )
+        times_vals = (
+            sub[time_col].to_numpy(dtype=np.float32)
+            if time_col in sub.columns
+            else np.arange(len(split_indices), dtype=np.float32)
+        )
+        out_df = pd.DataFrame(
+            {
+                "patient_id": sub[patient_id_col].astype(str).to_numpy(),
+                "ICULOS": times_vals,
+                "SepsisLabel": np.asarray(y_true, dtype=np.int32),
+                "prob": np.asarray(probs, dtype=np.float32),
+                "hospital_source": hosp_vals,
+            }
+        )
+
+    out_path = reports_dir / f"predictions_{model_slug}_{split_name}.parquet"
+    out_df.to_parquet(out_path, index=False)
+    logger.info(f"Saved {len(out_df):,} {split_name} predictions -> {out_path.name}")
+    return out_path
+
+
+def _fit_xgb_quantile_dmatrix(
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    X_val: Optional[pd.DataFrame],
+    y_val: Optional[np.ndarray],
+    xgb_params: Dict[str, Any],
+    device: str,
+    scale_pos_weight: float,
+    resolved_seed: int,
+    has_val_eval: bool,
+) -> Tuple[xgb.XGBClassifier, str]:
+    """
+    Fits XGBoost using memory-efficient QuantileDMatrix and frees dense DataFrames
+    immediately after DMatrix quantization. Falls back cleanly from 'cuda' to 'cpu'
+    if CUDA execution fails.
+    """
+    n_estimators = int(xgb_params.get("n_estimators", 300))
+    early_stopping_rounds = xgb_params.get("early_stopping_rounds", 30)
+    if early_stopping_rounds is not None:
+        early_stopping_rounds = int(early_stopping_rounds)
+    if not has_val_eval:
+        early_stopping_rounds = None
+
+    train_params: Dict[str, Any] = {
+        "objective": "binary:logistic",
+        "learning_rate": float(xgb_params.get("learning_rate", 0.05)),
+        "max_depth": int(xgb_params.get("max_depth", 5)),
+        "subsample": float(xgb_params.get("subsample", 0.8)),
+        "colsample_bytree": float(xgb_params.get("colsample_bytree", 0.8)),
+        "scale_pos_weight": float(scale_pos_weight),
+        "tree_method": str(xgb_params.get("tree_method", "hist")),
+        "device": device,
+        "eval_metric": str(xgb_params.get("eval_metric", "aucpr")),
+        "seed": int(xgb_params.get("random_state", resolved_seed)),
+        "nthread": int(xgb_params.get("n_jobs", -1)),
+    }
+
+    dtrain = xgb.QuantileDMatrix(X_train, label=y_train)
+    evals: List[Tuple[xgb.DMatrix, str]] = []
+    dval = None
+    if has_val_eval and X_val is not None and y_val is not None and len(y_val) > 0:
+        dval = xgb.QuantileDMatrix(X_val, label=y_val, ref=dtrain)
+        evals = [(dval, "validation_0")]
+
+    # Release dense training slice before tree construction (huge RAM savings at 1.5M rows)
+    del X_train
+    gc.collect()
+
+    active_device = device
+    try:
+        booster = xgb.train(
+            params=train_params,
+            dtrain=dtrain,
+            num_boost_round=n_estimators,
+            evals=evals,
+            early_stopping_rounds=early_stopping_rounds,
+            verbose_eval=False,
+        )
+    except xgb.core.XGBoostError as exc:
+        if active_device == "cuda":
+            logger.warning(
+                f"XGBoost CUDA QuantileDMatrix fit failed ({exc}); falling back to device='cpu'."
+            )
+            active_device = "cpu"
+            train_params["device"] = "cpu"
+            booster = xgb.train(
+                params=train_params,
+                dtrain=dtrain,
+                num_boost_round=n_estimators,
+                evals=evals,
+                early_stopping_rounds=early_stopping_rounds,
+                verbose_eval=False,
+            )
+        else:
+            raise
+    finally:
+        del dtrain
+        if dval is not None:
+            del dval
+        gc.collect()
+
+    clf = xgb.XGBClassifier(
+        n_estimators=n_estimators,
+        learning_rate=train_params["learning_rate"],
+        max_depth=train_params["max_depth"],
+        subsample=train_params["subsample"],
+        colsample_bytree=train_params["colsample_bytree"],
+        scale_pos_weight=float(scale_pos_weight),
+        tree_method=train_params["tree_method"],
+        device=active_device,
+        eval_metric=train_params["eval_metric"],
+        early_stopping_rounds=early_stopping_rounds,
+        random_state=train_params["seed"],
+        n_jobs=train_params["nthread"],
+    )
+    clf._Booster = booster
+    clf.n_classes_ = 2
+    return clf, active_device
+
+
 def train_and_evaluate_baselines(
     config_path: Union[str, Path] = "configs/base.yaml",
     data_dir: Optional[Union[str, Path, List[Union[str, Path]]]] = None,
@@ -1016,6 +1271,10 @@ def train_and_evaluate_baselines(
     xgb_device: Optional[str] = None,
     expected_counts: Optional[Union[Dict[str, int], List[str]]] = None,
     allow_single_class_fallback: bool = False,
+    splits_path: Optional[Union[str, Path]] = None,
+    xgb_max_train_rows: Optional[int] = None,
+    lr_max_train_rows: Optional[int] = None,
+    ram_limit_mb: Optional[float] = None,
 ) -> Dict[str, Dict[str, Union[float, int, str, None]]]:
 
     ram_samples_mb: List[float] = [get_process_ram_mb()]
@@ -1098,6 +1357,7 @@ def train_and_evaluate_baselines(
     feat_hash = compute_feature_config_hash(
         feat_cfg, id_col=patient_id_col, time_col=time_col, target_col=target_col
     )
+    features_code_hash = compute_features_code_hash()
     if isinstance(expected_counts, dict):
         resolved_expected_counts = {str(k): int(v) for k, v in expected_counts.items()}
     else:
@@ -1174,6 +1434,7 @@ def train_and_evaluate_baselines(
                 code_version=code_version,
                 git_commit=git_commit,
                 expected_counts=resolved_expected_counts,
+                features_code_hash=features_code_hash,
             )
         )
     _record_ram("after_feature_load")
@@ -1276,6 +1537,7 @@ def train_and_evaluate_baselines(
         test_mask = (
             hosp_str == test_hosp
         ).to_numpy()
+        test_pids = set(patient_ids[test_mask].tolist())
 
         train_val_max_label = (
             feature_matrix.loc[train_val_mask]
@@ -1389,6 +1651,46 @@ def train_and_evaluate_baselines(
             .to_numpy()
         )
 
+    if splits_path is not None:
+        loaded_splits_path = Path(splits_path)
+        if loaded_splits_path.exists():
+            split_obj = json.loads(loaded_splits_path.read_text(encoding="utf-8"))
+            train_pids = {str(p) for p in split_obj.get("train_patient_ids", [])}
+            val_pids = {str(p) for p in split_obj.get("val_patient_ids", [])}
+            test_pids = {str(p) for p in split_obj.get("test_patient_ids", [])}
+            if (train_pids & val_pids) or (train_pids & test_pids) or (val_pids & test_pids):
+                raise ValueError(f"Loaded splits file {loaded_splits_path} contains overlapping patients.")
+            pid_str_series = feature_matrix[patient_id_col].astype(str)
+            train_mask = pid_str_series.isin(train_pids).to_numpy()
+            val_mask = pid_str_series.isin(val_pids).to_numpy()
+            test_mask = pid_str_series.isin(test_pids).to_numpy()
+            logger.info(
+                f"Loaded reusable patient splits from {loaded_splits_path} "
+                f"(train={len(train_pids):,}, val={len(val_pids):,}, test={len(test_pids):,} patients)."
+            )
+        else:
+            logger.info(f"--splits_path {loaded_splits_path} does not exist yet; saving generated splits there.")
+
+    resolved_reports_dir.mkdir(parents=True, exist_ok=True)
+    splits_payload = {
+        "seed": int(resolved_seed),
+        "cross_hospital": bool(cross_hospital_split),
+        "train_patient_ids": sorted(str(p) for p in train_pids),
+        "val_patient_ids": sorted(str(p) for p in val_pids),
+        "test_patient_ids": sorted(str(p) for p in test_pids),
+    }
+    splits_out_path = resolved_reports_dir / "splits.json"
+    splits_out_path.write_text(json.dumps(splits_payload, indent=2), encoding="utf-8")
+    if splits_path is not None:
+        custom_splits_out = Path(splits_path)
+        if not custom_splits_out.exists():
+            custom_splits_out.parent.mkdir(parents=True, exist_ok=True)
+            custom_splits_out.write_text(json.dumps(splits_payload, indent=2), encoding="utf-8")
+    logger.info(
+        f"Saved patient splits -> {splits_out_path.name} "
+        f"(train={len(train_pids):,}, val={len(val_pids):,}, test={len(test_pids):,} patients)"
+    )
+
     y_train = y[
         train_mask
     ]
@@ -1470,117 +1772,87 @@ def train_and_evaluate_baselines(
     metrics_summary = []
 
     # ==========================================================================
-    # Model 1: XGBoost
+    # Model 1: XGBoost (QuantileDMatrix + configurable row guard)
     # ==========================================================================
 
     logger.info(
         "Training Model 1: XGBoost Gradient Boosting Classifier..."
     )
 
-    xgb_model = xgb.XGBClassifier(
-        n_estimators=int(xgb_params.get("n_estimators", 300)),
-        learning_rate=float(xgb_params.get("learning_rate", 0.05)),
-        max_depth=int(xgb_params.get("max_depth", 5)),
-        subsample=float(xgb_params.get("subsample", 0.8)),
-        colsample_bytree=float(xgb_params.get("colsample_bytree", 0.8)),
-        scale_pos_weight=scale_pos,
-        tree_method=xgb_params.get("tree_method", "hist"),
-        device=resolved_xgb_device,
-        eval_metric=xgb_params.get("eval_metric", "aucpr"),
-        early_stopping_rounds=xgb_params.get("early_stopping_rounds", 30),
-        random_state=int(xgb_params.get("random_state", resolved_seed)),
-        n_jobs=int(xgb_params.get("n_jobs", -1)),
+    resolved_xgb_max_rows = _parse_max_train_rows(
+        xgb_max_train_rows,
+        xgb_params.get("max_train_rows", None),
     )
-
-    # --------------------------------------------------------------------------
-    # MEMORY GUARD FOR XGBOOST (subsample indices before slicing DataFrame)
-    # --------------------------------------------------------------------------
-
-    max_xgb_train_rows = 200000
     train_idx = np.flatnonzero(train_mask)
     val_idx = np.flatnonzero(val_mask)
     test_idx = np.flatnonzero(test_mask)
 
-    if len(train_idx) > max_xgb_train_rows:
-
+    rng_xgb = np.random.default_rng(resolved_seed)
+    xgb_train_idx = subsample_keep_all_positives(
+        train_idx,
+        y,
+        max_rows=resolved_xgb_max_rows,
+        rng=rng_xgb,
+    )
+    if resolved_xgb_max_rows is not None and len(xgb_train_idx) < len(train_idx):
         logger.info(
-            f"Memory Guard: Subsampling "
-            f"{max_xgb_train_rows:,} rows "
-            f"from {len(train_idx):,} "
-            f"training rows for XGBoost..."
+            f"XGBoost Row Guard: kept all {int(np.sum(y[xgb_train_idx] == 1)):,} positives and "
+            f"subsampled negatives to {len(xgb_train_idx):,} / {len(train_idx):,} training rows "
+            f"(cap={resolved_xgb_max_rows:,})."
         )
-
-        rng = np.random.default_rng(
-            resolved_seed
-        )
-
-        xgb_pos = rng.choice(
-            len(train_idx),
-            size=max_xgb_train_rows,
-            replace=False
-        )
-        xgb_train_idx = train_idx[xgb_pos]
     else:
-        xgb_train_idx = train_idx
+        logger.info(
+            f"XGBoost Row Guard: uncapped, using all {len(xgb_train_idx):,} training rows "
+            f"with QuantileDMatrix (device={resolved_xgb_device})."
+        )
+
+    y_train_xgb = y[xgb_train_idx]
+    n_pos_xgb = int(np.sum(y_train_xgb == 1))
+    n_neg_xgb = int(np.sum(y_train_xgb == 0))
+    scale_pos_xgb = max(1.0, float(n_neg_xgb) / max(1.0, float(n_pos_xgb)))
+
+    estimate_training_ram_mb(
+        stage="XGBoost",
+        current_rss_mb=get_process_ram_mb(),
+        n_train=len(xgb_train_idx),
+        n_val=len(val_idx),
+        n_features=len(feature_cols),
+        multiplier=1.6,
+        ram_limit_mb=ram_limit_mb,
+    )
 
     X_train_xgb = feature_matrix.iloc[xgb_train_idx][feature_cols]
-    y_train_xgb = y[xgb_train_idx]
     X_val_xgb = feature_matrix.iloc[val_idx][feature_cols]
 
     logger.info(
-        f"XGBoost training rows: "
-        f"{len(y_train_xgb):,}"
+        f"XGBoost training rows: {len(y_train_xgb):,} "
+        f"(pos={n_pos_xgb:,}, neg={n_neg_xgb:,}, scale_pos_weight={scale_pos_xgb:.2f})"
     )
-
     logger.info(
-        f"XGBoost validation rows: "
-        f"{len(y_val):,}"
+        f"XGBoost validation rows: {len(y_val):,}"
     )
-
-    # --------------------------------------------------------------------------
-    # Train XGBoost
-    # --------------------------------------------------------------------------
 
     has_val_pos = bool(np.sum(y_val == 1) > 0)
     has_val_neg = bool(np.sum(y_val == 0) > 0)
-
-    if has_val_pos and has_val_neg:
-        eval_set = [
-            (
-                X_val_xgb,
-                y_val
-            )
-        ]
-    else:
-        eval_set = None
-        xgb_model.set_params(early_stopping_rounds=None)
+    has_val_eval = bool(has_val_pos and has_val_neg)
+    if not has_val_eval:
         logger.warning(
             "Validation set does not contain both classes; "
             "early stopping disabled for this run."
         )
 
-    try:
-        xgb_model.fit(
-            X_train_xgb,
-            y_train_xgb,
-            eval_set=eval_set,
-            verbose=False,
-        )
-    except xgb.core.XGBoostError as exc:
-        if resolved_xgb_device == "cuda":
-            logger.warning(
-                f"XGBoost CUDA fit failed ({exc}); falling back to device='cpu'."
-            )
-            resolved_xgb_device = "cpu"
-            xgb_model.set_params(device="cpu")
-            xgb_model.fit(
-                X_train_xgb,
-                y_train_xgb,
-                eval_set=eval_set,
-                verbose=False,
-            )
-        else:
-            raise
+    xgb_model, resolved_xgb_device = _fit_xgb_quantile_dmatrix(
+        X_train=X_train_xgb,
+        y_train=y_train_xgb,
+        X_val=X_val_xgb if len(val_idx) > 0 else None,
+        y_val=y_val if len(val_idx) > 0 else None,
+        xgb_params=xgb_params,
+        device=resolved_xgb_device,
+        scale_pos_weight=scale_pos_xgb,
+        resolved_seed=resolved_seed,
+        has_val_eval=has_val_eval,
+    )
+    del X_train_xgb, y_train_xgb
     _record_ram("after_xgboost_fit")
 
     # Select threshold strictly on validation set (never on test set)
@@ -1594,15 +1866,28 @@ def train_and_evaluate_baselines(
         )
     elif allow_fallback:
         logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
+        xgb_val_probs = np.empty(0, dtype=np.float32)
         xgb_thresh, xgb_thresh_src = 0.5, "val:empty_fallback_0.5"
     else:
         raise ValueError("Real-data validation split is empty; cannot select threshold.")
+
+    save_split_predictions(
+        reports_dir=resolved_reports_dir,
+        model_slug="xgboost",
+        split_name="val",
+        feature_matrix=feature_matrix,
+        split_indices=val_idx,
+        y_true=y_val,
+        probs=xgb_val_probs,
+        patient_id_col=patient_id_col,
+        time_col=time_col,
+    )
 
     logger.info(
         f"XGBoost threshold selected: {xgb_thresh:.4f} (source={xgb_thresh_src})"
     )
 
-    del X_train_xgb, y_train_xgb, X_val_xgb
+    del X_val_xgb
     gc.collect()
 
     # Predict on test split in memory-bounded batches
@@ -1614,6 +1899,18 @@ def train_and_evaluate_baselines(
         xgb_prob_chunks.append(xgb_model.predict_proba(X_test_batch)[:, 1])
         del X_test_batch
     xgb_probs = np.concatenate(xgb_prob_chunks) if xgb_prob_chunks else np.empty(0, dtype=np.float32)
+
+    save_split_predictions(
+        reports_dir=resolved_reports_dir,
+        model_slug="xgboost",
+        split_name="test",
+        feature_matrix=feature_matrix,
+        split_indices=test_idx,
+        y_true=y_test,
+        probs=xgb_probs,
+        patient_id_col=patient_id_col,
+        time_col=time_col,
+    )
 
     results_dict[
         "XGBoost"
@@ -1657,29 +1954,35 @@ def train_and_evaluate_baselines(
         "Training Model 2: Regularized Logistic Regression..."
     )
 
-    max_lr_train_rows = 150000
+    lr_params = models_cfg.get("logistic_regression", {})
+    resolved_lr_max_rows = _parse_max_train_rows(
+        lr_max_train_rows,
+        lr_params.get("max_train_rows", 250000),
+    )
 
-    if len(train_idx) > max_lr_train_rows:
-
+    rng_lr = np.random.default_rng(resolved_seed)
+    lr_train_idx = subsample_keep_all_positives(
+        train_idx,
+        y,
+        max_rows=resolved_lr_max_rows,
+        rng=rng_lr,
+    )
+    if resolved_lr_max_rows is not None and len(lr_train_idx) < len(train_idx):
         logger.info(
-            f"Memory Guard: Subsampling "
-            f"{max_lr_train_rows:,} rows "
-            f"from training set for "
-            f"Logistic Regression..."
+            f"Logistic Regression Row Guard: kept all {int(np.sum(y[lr_train_idx] == 1)):,} positives "
+            f"and subsampled negatives to {len(lr_train_idx):,} / {len(train_idx):,} training rows "
+            f"(cap={resolved_lr_max_rows:,})."
         )
 
-        rng = np.random.default_rng(
-            resolved_seed
-        )
-
-        lr_pos = rng.choice(
-            len(train_idx),
-            size=max_lr_train_rows,
-            replace=False
-        )
-        lr_train_idx = train_idx[lr_pos]
-    else:
-        lr_train_idx = train_idx
+    estimate_training_ram_mb(
+        stage="LogisticRegression",
+        current_rss_mb=get_process_ram_mb(),
+        n_train=len(lr_train_idx),
+        n_val=len(val_idx),
+        n_features=len(feature_cols),
+        multiplier=2.5,
+        ram_limit_mb=ram_limit_mb,
+    )
 
     X_train_lr = feature_matrix.iloc[lr_train_idx][feature_cols]
     y_train_lr = y[lr_train_idx]
@@ -1766,9 +2069,22 @@ def train_and_evaluate_baselines(
         )
     elif allow_fallback:
         logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
+        lr_val_probs = np.empty(0, dtype=np.float32)
         lr_thresh, lr_thresh_src = 0.5, "val:empty_fallback_0.5"
     else:
         raise ValueError("Real-data validation split is empty; cannot select threshold.")
+
+    save_split_predictions(
+        reports_dir=resolved_reports_dir,
+        model_slug="logistic_regression",
+        split_name="val",
+        feature_matrix=feature_matrix,
+        split_indices=val_idx,
+        y_true=y_val,
+        probs=lr_val_probs,
+        patient_id_col=patient_id_col,
+        time_col=time_col,
+    )
 
     del X_val_scaled
     gc.collect()
@@ -1787,6 +2103,18 @@ def train_and_evaluate_baselines(
         lr_prob_chunks.append(lr_model.predict_proba(X_test_scaled_batch)[:, 1])
         del X_test_batch, X_test_imp, X_test_scaled_batch
     lr_probs = np.concatenate(lr_prob_chunks) if lr_prob_chunks else np.empty(0, dtype=np.float32)
+
+    save_split_predictions(
+        reports_dir=resolved_reports_dir,
+        model_slug="logistic_regression",
+        split_name="test",
+        feature_matrix=feature_matrix,
+        split_indices=test_idx,
+        y_true=y_test,
+        probs=lr_probs,
+        patient_id_col=patient_id_col,
+        time_col=time_col,
+    )
 
     results_dict[
         "Logistic Regression"
@@ -2106,6 +2434,34 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
+        "--splits_path",
+        type=str,
+        default=None,
+        help="Optional path to reusable splits.json (if exists, reuses identical patient splits)"
+    )
+
+    parser.add_argument(
+        "--xgb_max_train_rows",
+        type=int,
+        default=None,
+        help="Override models.xgboost.max_train_rows (<=0 means uncapped; defaults to config)"
+    )
+
+    parser.add_argument(
+        "--lr_max_train_rows",
+        type=int,
+        default=None,
+        help="Override models.logistic_regression.max_train_rows (<=0 means uncapped; defaults to config)"
+    )
+
+    parser.add_argument(
+        "--ram_limit_mb",
+        type=float,
+        default=None,
+        help="Optional hard projected peak RAM ceiling in MiB before model allocation"
+    )
+
+    parser.add_argument(
         "--force_recompute",
         action="store_true",
         help=(
@@ -2136,4 +2492,8 @@ if __name__ == "__main__":
         xgb_device=args.xgb_device,
         expected_counts=args.expected_counts,
         allow_single_class_fallback=args.allow_single_class_fallback,
+        splits_path=args.splits_path,
+        xgb_max_train_rows=args.xgb_max_train_rows,
+        lr_max_train_rows=args.lr_max_train_rows,
+        ram_limit_mb=args.ram_limit_mb,
     )

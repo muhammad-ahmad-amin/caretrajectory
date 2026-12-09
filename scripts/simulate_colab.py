@@ -174,6 +174,7 @@ def run_simulation() -> None:
             ns["EXPECTED_B"] = 40
             ns["MAX_FILES"] = 20
             ns["CHUNK_SIZE"] = 20
+            ns["BACKGROUND_SYNC_INTERVAL_SEC"] = 2
             ns["RUN_MODE"] = "all"
             ns["XGB_DEVICE"] = "cuda"
 
@@ -194,12 +195,15 @@ def run_simulation() -> None:
             repo_dir = Path(ns["REPO_DIR"])
             drive_out = Path(ns["DRIVE_OUT"])
 
-            # Verify Drive excluded trial outputs & excluded master parquet (SYNC_MASTER_CACHE=False)
+            # Verify Drive excluded trial outputs, synced master parquet (SYNC_MASTER_CACHE=True), splits & predictions
             assert not (drive_out / "reports" / "trial").exists(), "Trial outputs must NOT be synced to Drive!"
-            assert not (drive_out / "data_processed" / "full" / "engineered_features.parquet").exists(), (
-                "Master parquet must be skipped when SYNC_MASTER_CACHE=False!"
+            assert (drive_out / "data_processed" / "full" / "engineered_features.parquet").exists(), (
+                "Master parquet must be synced when SYNC_MASTER_CACHE=True!"
             )
             assert (drive_out / "reports" / "full" / "baseline_metrics.json").exists()
+            assert (drive_out / "reports" / "full" / "splits.json").exists()
+            assert (drive_out / "reports" / "full" / "predictions_xgboost_test.parquet").exists()
+            assert (drive_out / "reports" / "full" / "predictions_logistic_regression_val.parquet").exists()
             assert (drive_out / "reports" / "cross_hospital" / "baseline_metrics.json").exists()
             assert (drive_out / "data_processed" / "full" / "checkpoints" / "manifest.json").exists()
 
@@ -210,6 +214,9 @@ def run_simulation() -> None:
 
             restored_chunks = sorted((repo_dir / "data_processed" / "full" / "checkpoints").glob("chunk_*.parquet"))
             assert len(restored_chunks) == 4, f"Expected 4 restored chunks, got {len(restored_chunks)}"
+            assert (repo_dir / "data_processed" / "full" / "engineered_features.parquet").exists(), (
+                "Restored master feature cache missing!"
+            )
 
             ns["RUN_MODE"] = "full"
             exec_cell("ct-09-full-code")
