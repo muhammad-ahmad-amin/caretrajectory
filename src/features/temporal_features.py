@@ -1,13 +1,4 @@
-"""
-src/features/temporal_features.py
-================================================================================
-CareTrajectory — High-Throughput Temporal Feature Extraction Engine
-
-Extracts non-lookahead multi-horizon rolling statistics (mean, min, max, std),
-physiological deltas (rates of change), and measurement missingness dynamics
-across patient ICU timelines. Grouping strictly preserves patient boundaries.
-================================================================================
-"""
+"""Causal temporal feature extraction (rolling stats, deltas, missingness)."""
 
 import logging
 import os
@@ -245,8 +236,7 @@ class TemporalFeatureExtractor:
         # Cache feature column list (excluding identifiers, target, and passthrough metadata)
         exclude_cols = {self.patient_id_col, self.time_col, self.target_col} | set(self.passthrough_cols)
         self.feature_names_ = [c for c in transformed_df.columns if c not in exclude_cols]
-        
-        # Optimize memory footprint by downcasting float64 to float32
+
         float_cols = transformed_df.select_dtypes(include=["float64"]).columns
         if len(float_cols) > 0:
             transformed_df[float_cols] = transformed_df[float_cols].astype(np.float32)

@@ -1,9 +1,4 @@
-"""
-src/utils/config.py
-================================================================================
-CareTrajectory — Master YAML Configuration Loader & Defaults
-================================================================================
-"""
+"""YAML configuration loader and default settings."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -78,6 +73,24 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "n_jobs": -1,
             "max_train_rows": None,
         },
+        "lightgbm": {
+            "n_estimators": 500,
+            "learning_rate": 0.05,
+            "num_leaves": 31,
+            "max_depth": -1,
+            "subsample": 0.8,
+            "colsample_bytree": 0.8,
+            "min_child_samples": 50,
+            "max_bin": 63,
+            "early_stopping_rounds": 30,
+            "random_state": 42,
+            "n_jobs": -1,
+            "max_train_rows": None,
+        },
+    },
+    "tuning": {
+        "n_trials": 35,
+        "tune_minutes": 20,
     },
     "evaluation": {
         "target_column": "SepsisLabel",

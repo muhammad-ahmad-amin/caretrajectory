@@ -585,7 +585,7 @@ class TestEvaluationSuite(unittest.TestCase):
         sub_all = subsample_keep_all_positives(indices, y, max_rows=None, rng=rng)
         self.assertEqual(len(sub_all), 1000)
 
-        # RAM guard fails cleanly when cap exceeded
+        # RAM guard fails cleanly when cap or 0.85x available memory exceeded
         with self.assertRaises(MemoryError):
             estimate_training_ram_mb(
                 stage="TestXGB",
@@ -593,9 +593,52 @@ class TestEvaluationSuite(unittest.TestCase):
                 n_train=1_000_000,
                 n_val=200_000,
                 n_features=200,
-                multiplier=1.6,
+                multiplier=2.2,
                 ram_limit_mb=600.0,
             )
+
+    def test_low_available_ram_switches_to_streaming_and_aborts_critically(self):
+        """Simulate tight available RAM: in-memory auto-switches to streaming; critical RAM aborts cleanly."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # 120 patients (~3.8k rows * 264 float32 cols -> raw train+val ~3.2 MB):
+            # in_memory (2.2x) ~7.0 MB > 0.85 * 5.0 (4.25 MB) => auto-switches to streaming!
+            # streaming (0.85x) ~2.7 MB <= 4.25 MB => succeeds cleanly.
+            tight_vm = SimpleNamespace(available=int(5.0 * 1024 * 1024))
+            with patch("scripts.train_baseline.psutil.virtual_memory", return_value=tight_vm):
+                with self.assertLogs("CareTrajectory.BaselineTrainer", level="WARNING") as cm:
+                    res = train_and_evaluate_baselines(
+                        use_synthetic=True,
+                        n_synthetic_patients=120,
+                        processed_dir=tmp / "tight" / "proc",
+                        reports_dir=tmp / "tight" / "rep",
+                        figures_dir=tmp / "tight" / "fig",
+                        models_dir=tmp / "tight" / "mod",
+                        lr_max_train_rows=400,
+                        seed=42,
+                    )
+                self.assertIn("Switching automatically to low-memory Parquet streaming path", "\n".join(cm.output))
+                self.assertIn("XGBoost", res)
+                self.assertIn("peak_rss_mb", res["XGBoost"])
+                self.assertFalse(res["XGBoost"]["subsampled"])
+
+            # Critical available RAM (0.5 MB): even streaming aborts with actionable MemoryError
+            crit_vm = SimpleNamespace(available=int(0.5 * 1024 * 1024))
+            with patch("scripts.train_baseline.psutil.virtual_memory", return_value=crit_vm):
+                with self.assertRaises(MemoryError) as ctx_crit:
+                    train_and_evaluate_baselines(
+                        use_synthetic=True,
+                        n_synthetic_patients=120,
+                        processed_dir=tmp / "crit" / "proc",
+                        reports_dir=tmp / "crit" / "rep",
+                        figures_dir=tmp / "crit" / "fig",
+                        models_dir=tmp / "crit" / "mod",
+                        seed=42,
+                    )
+                self.assertIn("--xgb_max_train_rows", str(ctx_crit.exception))
 
     def test_splits_and_prediction_parquets_saved_and_reused(self):
         """Pipeline writes splits.json + predictions_<model>_{val,test}.parquet and honors --splits_path."""
@@ -616,6 +659,11 @@ class TestEvaluationSuite(unittest.TestCase):
                 seed=42,
             )
             self.assertIn("XGBoost", res1)
+            self.assertIn("peak_rss_mb", res1["XGBoost"])
+            self.assertEqual(res1["XGBoost"]["train_rows_used"], 200)
+            self.assertTrue(res1["XGBoost"]["subsampled"])
+            md_text = (rep1 / "baseline_metrics.md").read_text(encoding="utf-8")
+            self.assertIn("TRAINING-ROW SUBSAMPLING NOTICE", md_text)
             splits_file = rep1 / "splits.json"
             self.assertTrue(splits_file.exists())
             splits_obj = json.loads(splits_file.read_text(encoding="utf-8"))

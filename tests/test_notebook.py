@@ -31,28 +31,29 @@ class TestColabNotebook(unittest.TestCase):
         cls.nb = nbformat.reads(cls.nb_text, as_version=4)
 
     def test_nbformat_valid_4_5_with_unique_ids(self):
-        self.assertEqual(self.nb["nbformat"], 4)
-        self.assertEqual(self.nb["nbformat_minor"], 5)
-        nbformat.validate(self.nb)
-
-        ids = [c.get("id") for c in self.nb["cells"]]
-        self.assertTrue(all(isinstance(cid, str) and len(cid) > 0 for cid in ids))
-        self.assertEqual(len(ids), len(set(ids)), "Cell IDs must be unique.")
+        for nb in (self.nb,):
+            self.assertEqual(nb["nbformat"], 4)
+            self.assertEqual(nb["nbformat_minor"], 5)
+            nbformat.validate(nb)
+            ids = [c.get("id") for c in nb["cells"]]
+            self.assertTrue(all(isinstance(cid, str) and len(cid) > 0 for cid in ids))
+            self.assertEqual(len(ids), len(set(ids)), "Cell IDs must be unique.")
 
     def test_every_code_cell_parses_with_ast(self):
-        for cell in self.nb["cells"]:
-            if cell["cell_type"] != "code":
-                continue
-            lines = [
-                line
-                for line in cell["source"].splitlines()
-                if not line.lstrip().startswith(("!", "%"))
-            ]
-            cleaned = "\n".join(lines)
-            try:
-                ast.parse(cleaned)
-            except SyntaxError as exc:
-                self.fail(f"SyntaxError in cell {cell.get('id')}: {exc}")
+        for nb in (self.nb,):
+            for cell in nb["cells"]:
+                if cell["cell_type"] != "code":
+                    continue
+                lines = [
+                    line
+                    for line in cell["source"].splitlines()
+                    if not line.lstrip().startswith(("!", "%"))
+                ]
+                cleaned = "\n".join(lines)
+                try:
+                    ast.parse(cleaned)
+                except SyntaxError as exc:
+                    self.fail(f"SyntaxError in cell {cell.get('id')}: {exc}")
 
     def test_all_notebook_flags_exist_in_train_baseline_argparse(self):
         help_res = subprocess.run(
@@ -96,20 +97,18 @@ class TestColabNotebook(unittest.TestCase):
         self.assertIn("cross_chk = cross_proc / 'checkpoints'", cross_src)
 
     def test_no_tokens_lockfile_install_or_windows_paths(self):
-        full_text = "\n".join(c["source"] for c in self.nb["cells"])
-        code_text = "\n".join(c["source"] for c in self.nb["cells"] if c["cell_type"] == "code")
+        for nb in (self.nb,):
+            full_text = "\n".join(c["source"] for c in nb["cells"])
+            code_text = "\n".join(c["source"] for c in nb["cells"] if c["cell_type"] == "code")
 
-        for pattern in [r"ghp_[A-Za-z0-9]{10,}", r"github_pat_[A-Za-z0-9_]{10,}", r"AIza[0-9A-Za-z_-]{10,}"]:
-            self.assertIsNone(re.search(pattern, full_text), f"Found token-like pattern {pattern}")
+            for pattern in [r"ghp_[A-Za-z0-9]{10,}", r"github_pat_[A-Za-z0-9_]{10,}", r"AIza[0-9A-Za-z_-]{10,}"]:
+                self.assertIsNone(re.search(pattern, full_text), f"Found token-like pattern {pattern}")
 
-        # Must install requirements.txt, never requirements.lock.txt
-        self.assertIn("requirements.txt", code_text)
-        self.assertNotIn("pip install -q -r requirements.lock.txt", code_text)
-        self.assertNotIn("requirements.lock.txt", code_text)
+            self.assertIn("requirements.txt", code_text)
+            self.assertNotIn("requirements.lock.txt", code_text)
 
-        # Must contain zero hardcoded Windows paths or local user paths
-        for bad in ["C:\\", "C:/", "Users\\PMLS", "Users/PMLS", "Desktop\\ML Project", "Desktop/ML Project"]:
-            self.assertNotIn(bad, full_text, f"Found hardcoded local/Windows path {bad!r}")
+            for bad in ["C:\\", "C:/", "Users\\PMLS", "Users/PMLS", "Desktop\\ML Project", "Desktop/ML Project"]:
+                self.assertNotIn(bad, full_text, f"Found hardcoded local/Windows path {bad!r}")
 
         # Default RUN_MODE must never be 'all' (uses 'full_and_cross' or 'trial')
         config_src = {c["id"]: c["source"] for c in self.nb["cells"]}["ct-02-config-code"]
@@ -117,10 +116,9 @@ class TestColabNotebook(unittest.TestCase):
         self.assertNotIn("RUN_MODE = 'all'", config_src)
 
     def test_committed_notebook_matches_generator(self):
-        expected_text = render_notebook_text()
         self.assertEqual(
             self.nb_text,
-            expected_text,
+            render_notebook_text(),
             "notebooks/caretrajectory_colab.ipynb is out of sync with scripts/build_colab_notebook.py",
         )
 

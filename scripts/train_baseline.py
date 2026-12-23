@@ -25,11 +25,11 @@ import joblib
 import numpy as np
 import pandas as pd
 import psutil
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
 import xgboost as xgb
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.implementation import LogisticRegression, StandardScaler
 
 from src.features.temporal_features import TemporalFeatureExtractor
 from src.evaluation.metrics import (
@@ -294,9 +294,7 @@ def validate_dataset_counts(
     return counts
 
 
-# ==============================================================================
 # 1. Synthetic ICU Data Generator
-# ==============================================================================
 
 def generate_synthetic_icu_cohort(
     n_patients: int = 120,
@@ -489,9 +487,7 @@ def generate_synthetic_icu_cohort(
     return df
 
 
-# ==============================================================================
 # 2. Multi-Dataset Loading
-# ==============================================================================
 
 def discover_patient_files(
     data_sources: Union[str, Path, List[Union[str, Path]]],
@@ -778,7 +774,8 @@ def load_or_extract_features_with_checkpoints(
     git_commit: str = "unknown",
     expected_counts: Optional[Dict[str, int]] = None,
     features_code_hash: Optional[str] = None,
-) -> pd.DataFrame:
+    return_path_only: bool = False,
+) -> Optional[pd.DataFrame]:
 
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -827,6 +824,17 @@ def load_or_extract_features_with_checkpoints(
             f"Found master feature cache: "
             f"{processed_features_path}"
         )
+
+        if return_path_only:
+            pq_meta = pq.read_metadata(processed_features_path)
+            ram_mb = _track_ram()
+            pa.default_memory_pool().release_unused()
+            logger.info(
+                f"Master cache verified (streaming mode, skipping full RAM load): "
+                f"{pq_meta.num_rows:,} rows, {pq_meta.num_columns:,} columns across "
+                f"{pq_meta.num_row_groups} row groups. (Process RAM: {ram_mb:.1f} MB)"
+            )
+            return None
 
         logger.info(
             "Loading precomputed engineered features "
@@ -1013,14 +1021,15 @@ def load_or_extract_features_with_checkpoints(
         encoding="utf-8",
     )
 
+    if return_path_only:
+        return None
+
     df_out = pd.read_parquet(processed_features_path)
     pa.default_memory_pool().release_unused()
     return df_out
 
 
-# ==============================================================================
 # 3. Model Training Engine
-# ==============================================================================
 
 def _parse_max_train_rows(
     cli_val: Optional[int],
@@ -1069,39 +1078,427 @@ def estimate_training_ram_mb(
     n_train: int,
     n_val: int,
     n_features: int,
-    multiplier: float = 1.8,
+    multiplier: float = 2.2,
     ram_limit_mb: Optional[float] = None,
 ) -> Tuple[float, float, float]:
     """
-    Estimates peak training RAM before dense slices/matrices are allocated and fails
-    with MemoryError if projected usage exceeds available system memory (or `ram_limit_mb`).
+    Estimates peak training RAM before allocations and enforces the 0.85x available-memory
+    guard cleanly with MemoryError and actionable guidance.
     """
     train_slice_mb = (float(n_train) * float(n_features) * 4.0) / (1024.0 * 1024.0)
     val_slice_mb = (float(n_val) * float(n_features) * 4.0) / (1024.0 * 1024.0)
     est_add_mb = (train_slice_mb + val_slice_mb) * float(multiplier)
     est_peak_mb = current_rss_mb + est_add_mb
     avail_mb = float(psutil.virtual_memory().available) / (1024.0 * 1024.0)
+    max_safe_add_mb = avail_mb * 0.85
 
     logger.info(
         f"[{stage}] Estimated peak RAM: {est_peak_mb:.1f} MB "
         f"(current RSS={current_rss_mb:.1f} MB, +{est_add_mb:.1f} MB working buffers, "
-        f"system available={avail_mb:.1f} MB)"
+        f"system available={avail_mb:.1f} MB, 85% add budget={max_safe_add_mb:.1f} MB)"
     )
 
     if ram_limit_mb is not None and est_peak_mb > ram_limit_mb:
         raise MemoryError(
             f"[{stage}] Estimated peak RAM ({est_peak_mb:.1f} MB) exceeds configured cap "
-            f"({ram_limit_mb:.1f} MB). Lower models.*.max_train_rows or chunk_size."
+            f"({ram_limit_mb:.1f} MB). Lower --xgb_max_train_rows / --lr_max_train_rows or --chunk_size."
         )
 
-    if est_add_mb > avail_mb * 0.90:
+    if est_add_mb > max_safe_add_mb:
         raise MemoryError(
-            f"[{stage}] Estimated additional working RAM ({est_add_mb:.1f} MB, projected peak "
-            f"{est_peak_mb:.1f} MB) exceeds 90% of available RAM ({avail_mb:.1f} MB). "
-            f"Set models.*.max_train_rows or reduce features/chunk_size to avoid kernel crash."
+            f"[{stage}] Estimated additional RAM (+{est_add_mb:.1f} MB, projected peak={est_peak_mb:.1f} MB) "
+            f"exceeds 0.85x available memory ({avail_mb:.1f} MB available, budget={max_safe_add_mb:.1f} MB). "
+            f"Switch to streaming or lower --xgb_max_train_rows / --lr_max_train_rows / --chunk_size."
         )
 
     return est_peak_mb, est_add_mb, avail_mb
+
+
+def _get_row_group_ranges(pf: Any) -> List[Tuple[int, int, int]]:
+    """Returns [(rg_idx, start_row, end_row), ...] across all row groups in a ParquetFile."""
+    ranges: List[Tuple[int, int, int]] = []
+    cursor = 0
+    for rg in range(pf.num_row_groups):
+        n_rows = int(pf.metadata.row_group(rg).num_rows)
+        ranges.append((rg, cursor, cursor + n_rows))
+        cursor += n_rows
+    return ranges
+
+
+class ParquetRowGroupDataIter(xgb.DataIter):
+    """
+    Zero-DataFrame XGBoost DataIter yielding float32 NumPy row-group batches directly from
+    Parquet for matching split rows so the full feature matrix never resides in host RAM.
+    """
+
+    def __init__(
+        self,
+        parquet_path: Path,
+        keep_mask: np.ndarray,
+        feature_cols: List[str],
+        target_col: str,
+    ) -> None:
+        super().__init__()
+        import pyarrow.parquet as pq
+
+        self._pq_path = Path(parquet_path)
+        self._pf = pq.ParquetFile(self._pq_path)
+        self._keep_mask = np.asarray(keep_mask, dtype=bool)
+        self._feature_cols = list(feature_cols)
+        self._target_col = target_col
+        self._ranges = _get_row_group_ranges(self._pf)
+        self._cursor = 0
+
+    def reset(self) -> None:
+        self._cursor = 0
+
+    def next(self, input_data) -> int:
+        import pyarrow as pa
+
+        while self._cursor < len(self._ranges):
+            rg_idx, start_row, end_row = self._ranges[self._cursor]
+            self._cursor += 1
+            mask = self._keep_mask[start_row:end_row]
+            n_match = int(np.sum(mask))
+            if n_match == 0:
+                continue
+
+            y_tbl = self._pf.read_row_group(rg_idx, columns=[self._target_col])
+            y_sub = (
+                y_tbl.column(0)
+                .combine_chunks()
+                .to_numpy(zero_copy_only=False)[mask]
+                .astype(np.int32, copy=False)
+            )
+            del y_tbl
+
+            feat_tbl = self._pf.read_row_group(rg_idx, columns=self._feature_cols)
+            X_chunk = np.empty((n_match, len(self._feature_cols)), dtype=np.float32)
+            for j, col in enumerate(feat_tbl.columns):
+                arr = col.combine_chunks().to_numpy(zero_copy_only=False)
+                X_chunk[:, j] = arr[mask]
+            del feat_tbl
+            pa.default_memory_pool().release_unused()
+
+            input_data(data=X_chunk, label=y_sub)
+            return 1
+        return 0
+
+
+def _load_split_float32_from_parquet(
+    parquet_path: Path,
+    keep_mask: np.ndarray,
+    feature_cols: List[str],
+    target_col: str,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Loads matching rows directly from Parquet into one contiguous float32 ndarray
+    without allocating an intermediate pandas DataFrame or duplicate NumPy copy.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    n_keep = int(np.sum(keep_mask))
+    n_features = len(feature_cols)
+    X_out = np.empty((n_keep, n_features), dtype=np.float32)
+    y_out = np.empty(n_keep, dtype=np.int32)
+    if n_keep == 0:
+        return X_out, y_out
+
+    pf = pq.ParquetFile(parquet_path)
+    write_pos = 0
+    for rg_idx, start_row, end_row in _get_row_group_ranges(pf):
+        mask = keep_mask[start_row:end_row]
+        n_match = int(np.sum(mask))
+        if n_match == 0:
+            continue
+
+        y_tbl = pf.read_row_group(rg_idx, columns=[target_col])
+        y_out[write_pos : write_pos + n_match] = (
+            y_tbl.column(0)
+            .combine_chunks()
+            .to_numpy(zero_copy_only=False)[mask]
+            .astype(np.int32, copy=False)
+        )
+        del y_tbl
+
+        feat_tbl = pf.read_row_group(rg_idx, columns=feature_cols)
+        for j, col in enumerate(feat_tbl.columns):
+            arr = col.combine_chunks().to_numpy(zero_copy_only=False)
+            X_out[write_pos : write_pos + n_match, j] = arr[mask]
+        del feat_tbl
+        write_pos += n_match
+
+    pa.default_memory_pool().release_unused()
+    return X_out, y_out
+
+
+def _in_place_median_impute_float32(
+    X: np.ndarray,
+    medians: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Computes column medians (or reuses `medians`) and fills NaN/Inf in-place on float32 ndarray."""
+    n_features = X.shape[1]
+    if medians is None:
+        medians = np.zeros(n_features, dtype=np.float32)
+        compute = True
+    else:
+        compute = False
+
+    for j in range(n_features):
+        col = X[:, j]
+        bad = ~np.isfinite(col)
+        if compute:
+            good = ~bad
+            if np.any(good):
+                med = float(np.median(col[good]))
+                medians[j] = np.float32(0.0 if not np.isfinite(med) else med)
+            else:
+                medians[j] = np.float32(0.0)
+        if np.any(bad):
+            col[bad] = medians[j]
+    return medians
+
+
+def _spill_feature_matrix_to_parquet(
+    feature_matrix: pd.DataFrame,
+    out_path: Path,
+    chunk_rows: int = 50_000,
+) -> Path:
+    """Writes an in-memory DataFrame to row-grouped Parquet so streaming training can proceed."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = None
+    try:
+        for start in range(0, len(feature_matrix), chunk_rows):
+            chunk_df = feature_matrix.iloc[start : start + chunk_rows]
+            tbl = pa.Table.from_pandas(chunk_df, preserve_index=False)
+            if writer is None:
+                writer = pq.ParquetWriter(out_path, tbl.schema, compression="snappy")
+            elif tbl.schema != writer.schema:
+                tbl = tbl.cast(writer.schema)
+            writer.write_table(tbl)
+            del tbl
+    finally:
+        if writer is not None:
+            writer.close()
+    pa.default_memory_pool().release_unused()
+    return out_path
+
+
+def _predict_and_stream_parquet(
+    reports_dir: Path,
+    model_slug: str,
+    split_name: str,
+    parquet_path: Path,
+    keep_mask: np.ndarray,
+    feature_cols: List[str],
+    patient_id_col: str,
+    time_col: str,
+    target_col: str,
+    predict_fn,
+) -> np.ndarray:
+    """
+    Streams Parquet row groups for `keep_mask`, calls `predict_fn(X_float32_batch)` to get 1D
+    probabilities, writes predictions incrementally to `predictions_<model>_<split>.parquet`,
+    and returns concatenated 1D probabilities.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    out_path = reports_dir / f"predictions_{model_slug}_{split_name}.parquet"
+
+    schema = pa.schema(
+        [
+            pa.field("patient_id", pa.string()),
+            pa.field("ICULOS", pa.float32()),
+            pa.field("SepsisLabel", pa.int32()),
+            pa.field("prob", pa.float32()),
+            pa.field("hospital_source", pa.string()),
+        ]
+    )
+
+    pf = pq.ParquetFile(parquet_path)
+    pf_names = set(pf.schema_arrow.names)
+    meta_cols = [patient_id_col, target_col]
+    has_time = time_col in pf_names
+    has_hosp = "hospital_source" in pf_names
+    if has_time:
+        meta_cols.append(time_col)
+    if has_hosp:
+        meta_cols.append("hospital_source")
+
+    prob_chunks: List[np.ndarray] = []
+    writer = pq.ParquetWriter(out_path, schema, compression="snappy")
+    total_written = 0
+    try:
+        for rg_idx, start_row, end_row in _get_row_group_ranges(pf):
+            mask = keep_mask[start_row:end_row]
+            n_match = int(np.sum(mask))
+            if n_match == 0:
+                continue
+
+            meta_tbl = pf.read_row_group(rg_idx, columns=meta_cols)
+            pids_batch = meta_tbl[patient_id_col].to_pandas().astype(str).to_numpy()[mask]
+            y_batch = (
+                meta_tbl[target_col]
+                .combine_chunks()
+                .to_numpy(zero_copy_only=False)[mask]
+                .astype(np.int32, copy=False)
+            )
+            if has_time:
+                t_batch = (
+                    meta_tbl[time_col]
+                    .combine_chunks()
+                    .to_numpy(zero_copy_only=False)[mask]
+                    .astype(np.float32, copy=False)
+                )
+            else:
+                t_batch = np.arange(total_written + 1, total_written + n_match + 1, dtype=np.float32)
+            if has_hosp:
+                hosp_batch = meta_tbl["hospital_source"].to_pandas().astype(str).to_numpy()[mask]
+            else:
+                hosp_batch = np.full(n_match, "unknown", dtype=object)
+            del meta_tbl
+
+            feat_tbl = pf.read_row_group(rg_idx, columns=feature_cols)
+            X_batch = np.empty((n_match, len(feature_cols)), dtype=np.float32)
+            for j, col in enumerate(feat_tbl.columns):
+                arr = col.combine_chunks().to_numpy(zero_copy_only=False)
+                X_batch[:, j] = arr[mask]
+            del feat_tbl
+
+            probs_batch = np.asarray(predict_fn(X_batch), dtype=np.float32)
+            del X_batch
+            pa.default_memory_pool().release_unused()
+
+            prob_chunks.append(probs_batch)
+            out_tbl = pa.table(
+                {
+                    "patient_id": pa.array(pids_batch.tolist(), type=pa.string()),
+                    "ICULOS": pa.array(t_batch, type=pa.float32()),
+                    "SepsisLabel": pa.array(y_batch, type=pa.int32()),
+                    "prob": pa.array(probs_batch, type=pa.float32()),
+                    "hospital_source": pa.array(hosp_batch.tolist(), type=pa.string()),
+                },
+                schema=schema,
+            )
+            writer.write_table(out_tbl)
+            total_written += n_match
+            del out_tbl
+    finally:
+        writer.close()
+
+    logger.info(f"Saved {total_written:,} {split_name} predictions (streamed) -> {out_path.name}")
+    return np.concatenate(prob_chunks) if prob_chunks else np.empty(0, dtype=np.float32)
+
+
+def _fit_xgb_quantile_dmatrix_streaming(
+    parquet_path: Path,
+    train_keep_mask: np.ndarray,
+    val_keep_mask: np.ndarray,
+    feature_cols: List[str],
+    target_col: str,
+    xgb_params: Dict[str, Any],
+    device: str,
+    scale_pos_weight: float,
+    resolved_seed: int,
+    has_val_eval: bool,
+) -> Tuple[xgb.XGBClassifier, str]:
+    """
+    Fits XGBoost using QuantileDMatrix backed by ParquetRowGroupDataIter so the full
+    training matrix never resides in host RAM. Falls back cleanly from 'cuda' to 'cpu'.
+    """
+    n_estimators = int(xgb_params.get("n_estimators", 300))
+    early_stopping_rounds = xgb_params.get("early_stopping_rounds", 30)
+    if early_stopping_rounds is not None:
+        early_stopping_rounds = int(early_stopping_rounds)
+    if not has_val_eval:
+        early_stopping_rounds = None
+
+    train_params: Dict[str, Any] = {
+        "objective": "binary:logistic",
+        "learning_rate": float(xgb_params.get("learning_rate", 0.05)),
+        "max_depth": int(xgb_params.get("max_depth", 5)),
+        "subsample": float(xgb_params.get("subsample", 0.8)),
+        "colsample_bytree": float(xgb_params.get("colsample_bytree", 0.8)),
+        "scale_pos_weight": float(scale_pos_weight),
+        "tree_method": str(xgb_params.get("tree_method", "hist")),
+        "device": device,
+        "eval_metric": str(xgb_params.get("eval_metric", "aucpr")),
+        "seed": int(xgb_params.get("random_state", resolved_seed)),
+        "nthread": int(xgb_params.get("n_jobs", -1)),
+    }
+
+    dtrain = xgb.QuantileDMatrix(
+        ParquetRowGroupDataIter(parquet_path, train_keep_mask, feature_cols, target_col)
+    )
+    dtrain.feature_names = list(feature_cols)
+
+    evals: List[Tuple[xgb.DMatrix, str]] = []
+    dval = None
+    if has_val_eval and int(np.sum(val_keep_mask)) > 0:
+        dval = xgb.QuantileDMatrix(
+            ParquetRowGroupDataIter(parquet_path, val_keep_mask, feature_cols, target_col),
+            ref=dtrain,
+        )
+        dval.feature_names = list(feature_cols)
+        evals = [(dval, "validation_0")]
+
+    active_device = device
+    try:
+        booster = xgb.train(
+            params=train_params,
+            dtrain=dtrain,
+            num_boost_round=n_estimators,
+            evals=evals,
+            early_stopping_rounds=early_stopping_rounds,
+            verbose_eval=False,
+        )
+    except xgb.core.XGBoostError as exc:
+        if active_device == "cuda":
+            logger.warning(
+                f"XGBoost CUDA streaming fit failed ({exc}); falling back to device='cpu'."
+            )
+            active_device = "cpu"
+            train_params["device"] = "cpu"
+            booster = xgb.train(
+                params=train_params,
+                dtrain=dtrain,
+                num_boost_round=n_estimators,
+                evals=evals,
+                early_stopping_rounds=early_stopping_rounds,
+                verbose_eval=False,
+            )
+        else:
+            raise
+    finally:
+        del dtrain
+        if dval is not None:
+            del dval
+        gc.collect()
+
+    booster.set_param({"device": "cpu"})
+    clf = xgb.XGBClassifier(
+        n_estimators=n_estimators,
+        learning_rate=train_params["learning_rate"],
+        max_depth=train_params["max_depth"],
+        subsample=train_params["subsample"],
+        colsample_bytree=train_params["colsample_bytree"],
+        scale_pos_weight=float(scale_pos_weight),
+        tree_method=train_params["tree_method"],
+        device=active_device,
+        eval_metric=train_params["eval_metric"],
+        early_stopping_rounds=early_stopping_rounds,
+        random_state=train_params["seed"],
+        n_jobs=train_params["nthread"],
+    )
+    clf._Booster = booster
+    clf.n_classes_ = 2
+    return clf, active_device
 
 
 def save_split_predictions(
@@ -1400,11 +1797,11 @@ def train_and_evaluate_baselines(
         passthrough_cols=["hospital_source"],
     )
 
-    # ==========================================================================
     # Dataset acquisition
-    # ==========================================================================
 
     is_synthetic_run = bool(use_synthetic or not data_dir)
+    parquet_source_path: Optional[Path] = None
+    temp_spill_dir_obj: Optional[Any] = None
 
     if is_synthetic_run:
 
@@ -1421,6 +1818,8 @@ def train_and_evaluate_baselines(
         feature_matrix = extractor.transform(
             raw_df
         )
+        del raw_df
+        gc.collect()
 
     else:
 
@@ -1444,13 +1843,13 @@ def train_and_evaluate_baselines(
                 git_commit=git_commit,
                 expected_counts=resolved_expected_counts,
                 features_code_hash=features_code_hash,
+                return_path_only=True,
             )
         )
+        parquet_source_path = resolved_processed_path
     _record_ram("after_feature_load")
 
-    # ==========================================================================
-    # Feature preparation
-    # ==========================================================================
+    # Feature preparation (metadata-only when backed by Parquet)
 
     exclude_cols = {
         patient_id_col,
@@ -1459,63 +1858,45 @@ def train_and_evaluate_baselines(
         "hospital_source",
     }
 
-    feature_cols = [
-        c
-        for c in feature_matrix.columns
-        if c not in exclude_cols
-    ]
+    if parquet_source_path is not None and feature_matrix is None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
 
-    float_cols = (
-        feature_matrix[feature_cols]
-        .select_dtypes(
-            include=["float64"]
-        )
-        .columns
-    )
+        schema_names = pq.read_schema(parquet_source_path).names
+        feature_cols = [c for c in schema_names if c not in exclude_cols]
+        meta_cols = [c for c in (patient_id_col, time_col, target_col, "hospital_source") if c in schema_names]
+        meta_df = pd.read_parquet(parquet_source_path, columns=meta_cols)
+        pa.default_memory_pool().release_unused()
+        total_rows = len(meta_df)
+    else:
+        assert feature_matrix is not None
+        feature_cols = [c for c in feature_matrix.columns if c not in exclude_cols]
+        float_cols = feature_matrix[feature_cols].select_dtypes(include=["float64"]).columns
+        if len(float_cols) > 0:
+            logger.info(f"Downcasting {len(float_cols)} float64 columns to float32...")
+            feature_matrix[float_cols] = feature_matrix[float_cols].astype(np.float32)
+        gc.collect()
+        meta_cols = [c for c in (patient_id_col, time_col, target_col, "hospital_source") if c in feature_matrix.columns]
+        meta_df = feature_matrix[meta_cols].copy()
+        total_rows = len(feature_matrix)
 
-    if len(float_cols) > 0:
-
-        logger.info(
-            f"Downcasting {len(float_cols)} "
-            f"float64 columns to float32..."
-        )
-
-        feature_matrix[
-            float_cols
-        ] = feature_matrix[
-            float_cols
-        ].astype(
-            np.float32
-        )
-
-    gc.collect()
-
-    y = feature_matrix[
-        target_col
-    ].to_numpy(
-        dtype=np.int32
-    )
-
-    patient_ids = np.asarray(
-        feature_matrix[patient_id_col].to_numpy()
-    )
+    y = meta_df[target_col].to_numpy(dtype=np.int32)
+    patient_ids = np.asarray(meta_df[patient_id_col].to_numpy())
     times = (
-        feature_matrix[time_col].to_numpy(dtype=np.float32)
-        if time_col in feature_matrix.columns
-        else np.arange(len(feature_matrix), dtype=np.float32)
+        meta_df[time_col].to_numpy(dtype=np.float32)
+        if time_col in meta_df.columns
+        else np.arange(total_rows, dtype=np.float32)
     )
 
-    # ==========================================================================
-    # Patient-level partitioning
-    # ==========================================================================
+    # Patient-level partitioning (operates purely on tiny `meta_df`)
 
     logger.info(
         "Partitioning cohort by unique patient IDs..."
     )
 
     hospitals = (
-        feature_matrix["hospital_source"]
-        if "hospital_source" in feature_matrix.columns
+        meta_df["hospital_source"]
+        if "hospital_source" in meta_df.columns
         else None
     )
 
@@ -1549,7 +1930,7 @@ def train_and_evaluate_baselines(
         test_pids = set(patient_ids[test_mask].tolist())
 
         train_val_max_label = (
-            feature_matrix.loc[train_val_mask]
+            meta_df.loc[train_val_mask]
             .groupby(patient_id_col)[target_col]
             .max()
         )
@@ -1598,7 +1979,7 @@ def train_and_evaluate_baselines(
         # Stratified Patient-Level Partitioning
         # Ensures deteriorating patients are proportionally distributed across splits
         patient_max_label = (
-            feature_matrix
+            meta_df
             .groupby(patient_id_col)[target_col]
             .max()
         )
@@ -1669,7 +2050,7 @@ def train_and_evaluate_baselines(
             test_pids = {str(p) for p in split_obj.get("test_patient_ids", [])}
             if (train_pids & val_pids) or (train_pids & test_pids) or (val_pids & test_pids):
                 raise ValueError(f"Loaded splits file {loaded_splits_path} contains overlapping patients.")
-            pid_str_series = feature_matrix[patient_id_col].astype(str)
+            pid_str_series = meta_df[patient_id_col].astype(str)
             train_mask = pid_str_series.isin(train_pids).to_numpy()
             val_mask = pid_str_series.isin(val_pids).to_numpy()
             test_mask = pid_str_series.isin(test_pids).to_numpy()
@@ -1714,6 +2095,9 @@ def train_and_evaluate_baselines(
 
     patient_ids_test = patient_ids[test_mask]
     times_test = times[test_mask]
+    del meta_df, hospitals, patient_ids, times
+    gc.collect()
+    _record_ram("after_split")
 
     logger.info(
         f"Data Partitioning: "
@@ -1744,30 +2128,11 @@ def train_and_evaluate_baselines(
             f"(got pos={int(np.sum(y_test == 1))}, neg={int(np.sum(y_test == 0))})."
         )
 
-    # ==========================================================================
     # Class imbalance
-    # ==========================================================================
 
-    n_neg = int(
-        np.sum(
-            y_train == 0
-        )
-    )
-
-    n_pos = int(
-        np.sum(
-            y_train == 1
-        )
-    )
-
-    scale_pos = max(
-        1.0,
-        float(n_neg)
-        / max(
-            1.0,
-            float(n_pos)
-        )
-    )
+    n_neg = int(np.sum(y_train == 0))
+    n_pos = int(np.sum(y_train == 1))
+    scale_pos = max(1.0, float(n_neg) / max(1.0, float(n_pos)))
 
     logger.info(
         f"Class Distribution: "
@@ -1780,22 +2145,14 @@ def train_and_evaluate_baselines(
     thresholds_dict: Dict[str, float] = {}
     metrics_summary = []
 
-    # ==========================================================================
-    # Model 1: XGBoost (QuantileDMatrix + configurable row guard)
-    # ==========================================================================
-
-    logger.info(
-        "Training Model 1: XGBoost Gradient Boosting Classifier..."
-    )
+    train_idx = np.flatnonzero(train_mask)
+    val_idx = np.flatnonzero(val_mask)
+    test_idx = np.flatnonzero(test_mask)
 
     resolved_xgb_max_rows = _parse_max_train_rows(
         xgb_max_train_rows,
         xgb_params.get("max_train_rows", None),
     )
-    train_idx = np.flatnonzero(train_mask)
-    val_idx = np.flatnonzero(val_mask)
-    test_idx = np.flatnonzero(test_mask)
-
     rng_xgb = np.random.default_rng(resolved_seed)
     xgb_train_idx = subsample_keep_all_positives(
         train_idx,
@@ -1803,13 +2160,16 @@ def train_and_evaluate_baselines(
         max_rows=resolved_xgb_max_rows,
         rng=rng_xgb,
     )
-    if resolved_xgb_max_rows is not None and len(xgb_train_idx) < len(train_idx):
-        logger.info(
-            f"XGBoost Row Guard: kept all {int(np.sum(y[xgb_train_idx] == 1)):,} positives and "
-            f"subsampled negatives to {len(xgb_train_idx):,} / {len(train_idx):,} training rows "
+    xgb_subsampled = bool(len(xgb_train_idx) < len(train_idx))
+    if xgb_subsampled:
+        xgb_sub_note = (
+            f"PROMINENT SUBSAMPLING: kept all {int(np.sum(y[xgb_train_idx] == 1)):,} positives and "
+            f"subsampled negatives to {len(xgb_train_idx):,} / {len(train_idx):,} rows "
             f"(cap={resolved_xgb_max_rows:,})."
         )
+        logger.warning(f"XGBoost Row Guard: {xgb_sub_note}")
     else:
+        xgb_sub_note = "Uncapped (100% of training rows used)."
         logger.info(
             f"XGBoost Row Guard: uncapped, using all {len(xgb_train_idx):,} training rows "
             f"with QuantileDMatrix (device={resolved_xgb_device})."
@@ -1820,117 +2180,220 @@ def train_and_evaluate_baselines(
     n_neg_xgb = int(np.sum(y_train_xgb == 0))
     scale_pos_xgb = max(1.0, float(n_neg_xgb) / max(1.0, float(n_pos_xgb)))
 
-    estimate_training_ram_mb(
-        stage="XGBoost",
-        current_rss_mb=get_process_ram_mb(),
-        n_train=len(xgb_train_idx),
-        n_val=len(val_idx),
-        n_features=len(feature_cols),
-        multiplier=1.6,
-        ram_limit_mb=ram_limit_mb,
-    )
+    use_streaming = bool(parquet_source_path is not None and feature_matrix is None)
+    if not use_streaming:
+        try:
+            estimate_training_ram_mb(
+                stage="XGBoost-InMemory",
+                current_rss_mb=get_process_ram_mb(),
+                n_train=len(xgb_train_idx),
+                n_val=len(val_idx),
+                n_features=len(feature_cols),
+                multiplier=2.2,
+                ram_limit_mb=ram_limit_mb,
+            )
+        except MemoryError as mem_exc:
+            logger.warning(
+                f"{mem_exc} Switching automatically to low-memory Parquet streaming path..."
+            )
+            import tempfile
 
-    X_train_xgb = feature_matrix.iloc[xgb_train_idx][feature_cols]
-    X_val_xgb = feature_matrix.iloc[val_idx][feature_cols]
+            temp_spill_dir_obj = tempfile.TemporaryDirectory()
+            parquet_source_path = _spill_feature_matrix_to_parquet(
+                feature_matrix,
+                Path(temp_spill_dir_obj.name) / "spilled_features.parquet",
+            )
+            del feature_matrix
+            feature_matrix = None
+            gc.collect()
+            use_streaming = True
 
-    logger.info(
-        f"XGBoost training rows: {len(y_train_xgb):,} "
-        f"(pos={n_pos_xgb:,}, neg={n_neg_xgb:,}, scale_pos_weight={scale_pos_xgb:.2f})"
-    )
-    logger.info(
-        f"XGBoost validation rows: {len(y_val):,}"
-    )
+    try:
+        # Model 1: XGBoost (QuantileDMatrix + 0.85x RAM Guard)
+        logger.info("Training Model 1: XGBoost Gradient Boosting Classifier...")
 
-    has_val_pos = bool(np.sum(y_val == 1) > 0)
-    has_val_neg = bool(np.sum(y_val == 0) > 0)
-    has_val_eval = bool(has_val_pos and has_val_neg)
-    if not has_val_eval:
-        logger.warning(
-            "Validation set does not contain both classes; "
-            "early stopping disabled for this run."
+        has_val_pos = bool(np.sum(y_val == 1) > 0)
+        has_val_neg = bool(np.sum(y_val == 0) > 0)
+        has_val_eval = bool(has_val_pos and has_val_neg)
+        if not has_val_eval:
+            logger.warning(
+                "Validation set does not contain both classes; "
+                "early stopping disabled for this run."
+            )
+
+        logger.info(
+            f"XGBoost training rows: {len(y_train_xgb):,} "
+            f"(pos={n_pos_xgb:,}, neg={n_neg_xgb:,}, scale_pos_weight={scale_pos_xgb:.2f}, "
+            f"streaming={use_streaming})"
         )
+        logger.info(f"XGBoost validation rows: {len(y_val):,}")
 
-    xgb_model, resolved_xgb_device = _fit_xgb_quantile_dmatrix(
-        X_train=X_train_xgb,
-        y_train=y_train_xgb,
-        X_val=X_val_xgb if len(val_idx) > 0 else None,
-        y_val=y_val if len(val_idx) > 0 else None,
-        xgb_params=xgb_params,
-        device=resolved_xgb_device,
-        scale_pos_weight=scale_pos_xgb,
-        resolved_seed=resolved_seed,
-        has_val_eval=has_val_eval,
-    )
-    del X_train_xgb, y_train_xgb
-    _record_ram("after_xgboost_fit")
+        if use_streaming:
+            assert parquet_source_path is not None
+            estimate_training_ram_mb(
+                stage="XGBoost-Streaming",
+                current_rss_mb=get_process_ram_mb(),
+                n_train=len(xgb_train_idx),
+                n_val=len(val_idx),
+                n_features=len(feature_cols),
+                multiplier=0.85,
+                ram_limit_mb=ram_limit_mb,
+            )
+            xgb_train_mask = np.zeros(total_rows, dtype=bool)
+            xgb_train_mask[xgb_train_idx] = True
 
-    # Select threshold strictly on validation set (never on test set)
-    if len(y_val) > 0:
-        xgb_val_probs = xgb_model.predict_proba(X_val_xgb)[:, 1]
-        xgb_thresh, xgb_thresh_src = select_threshold(
-            y_val,
-            xgb_val_probs,
-            strategy=threshold_strategy,
-            allow_single_class_fallback=allow_fallback,
-        )
-    elif allow_fallback:
-        logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
-        xgb_val_probs = np.empty(0, dtype=np.float32)
-        xgb_thresh, xgb_thresh_src = 0.5, "val:empty_fallback_0.5"
-    else:
-        raise ValueError("Real-data validation split is empty; cannot select threshold.")
+            xgb_model, resolved_xgb_device = _fit_xgb_quantile_dmatrix_streaming(
+                parquet_path=parquet_source_path,
+                train_keep_mask=xgb_train_mask,
+                val_keep_mask=val_mask,
+                feature_cols=feature_cols,
+                target_col=target_col,
+                xgb_params=xgb_params,
+                device=resolved_xgb_device,
+                scale_pos_weight=scale_pos_xgb,
+                resolved_seed=resolved_seed,
+                has_val_eval=has_val_eval,
+            )
+            del xgb_train_mask, y_train_xgb
+            gc.collect()
+            _record_ram("after_xgboost_fit")
 
-    save_split_predictions(
-        reports_dir=resolved_reports_dir,
-        model_slug="xgboost",
-        split_name="val",
-        feature_matrix=feature_matrix,
-        split_indices=val_idx,
-        y_true=y_val,
-        probs=xgb_val_probs,
-        patient_id_col=patient_id_col,
-        time_col=time_col,
-    )
+            if len(y_val) > 0:
+                xgb_val_probs = _predict_and_stream_parquet(
+                    reports_dir=resolved_reports_dir,
+                    model_slug="xgboost",
+                    split_name="val",
+                    parquet_path=parquet_source_path,
+                    keep_mask=val_mask,
+                    feature_cols=feature_cols,
+                    patient_id_col=patient_id_col,
+                    time_col=time_col,
+                    target_col=target_col,
+                    predict_fn=lambda Xb: xgb_model.predict_proba(Xb)[:, 1],
+                )
+                xgb_thresh, xgb_thresh_src = select_threshold(
+                    y_val,
+                    xgb_val_probs,
+                    strategy=threshold_strategy,
+                    allow_single_class_fallback=allow_fallback,
+                )
+            elif allow_fallback:
+                logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
+                xgb_val_probs = np.empty(0, dtype=np.float32)
+                xgb_thresh, xgb_thresh_src = 0.5, "val:empty_fallback_0.5"
+                _predict_and_stream_parquet(
+                    reports_dir=resolved_reports_dir,
+                    model_slug="xgboost",
+                    split_name="val",
+                    parquet_path=parquet_source_path,
+                    keep_mask=val_mask,
+                    feature_cols=feature_cols,
+                    patient_id_col=patient_id_col,
+                    time_col=time_col,
+                    target_col=target_col,
+                    predict_fn=lambda Xb: np.empty(0, dtype=np.float32),
+                )
+            else:
+                raise ValueError("Real-data validation split is empty; cannot select threshold.")
+            _record_ram("after_xgboost_val_predict")
 
-    logger.info(
-        f"XGBoost threshold selected: {xgb_thresh:.4f} (source={xgb_thresh_src})"
-    )
+            logger.info(
+                f"XGBoost threshold selected: {xgb_thresh:.4f} (source={xgb_thresh_src})"
+            )
 
-    del X_val_xgb
-    gc.collect()
+            xgb_probs = _predict_and_stream_parquet(
+                reports_dir=resolved_reports_dir,
+                model_slug="xgboost",
+                split_name="test",
+                parquet_path=parquet_source_path,
+                keep_mask=test_mask,
+                feature_cols=feature_cols,
+                patient_id_col=patient_id_col,
+                time_col=time_col,
+                target_col=target_col,
+                predict_fn=lambda Xb: xgb_model.predict_proba(Xb)[:, 1],
+            )
+            _record_ram("after_xgboost_test_predict")
+        else:
+            assert feature_matrix is not None
+            X_train_xgb = feature_matrix.iloc[xgb_train_idx][feature_cols]
+            X_val_xgb = feature_matrix.iloc[val_idx][feature_cols]
 
-    # Predict on test split in memory-bounded batches
-    eval_batch_size = 200000
-    xgb_prob_chunks = []
-    for start in range(0, len(test_idx), eval_batch_size):
-        batch_idx = test_idx[start:start + eval_batch_size]
-        X_test_batch = feature_matrix.iloc[batch_idx][feature_cols]
-        xgb_prob_chunks.append(xgb_model.predict_proba(X_test_batch)[:, 1])
-        del X_test_batch
-    xgb_probs = np.concatenate(xgb_prob_chunks) if xgb_prob_chunks else np.empty(0, dtype=np.float32)
+            xgb_model, resolved_xgb_device = _fit_xgb_quantile_dmatrix(
+                X_train=X_train_xgb,
+                y_train=y_train_xgb,
+                X_val=X_val_xgb if len(val_idx) > 0 else None,
+                y_val=y_val if len(val_idx) > 0 else None,
+                xgb_params=xgb_params,
+                device=resolved_xgb_device,
+                scale_pos_weight=scale_pos_xgb,
+                resolved_seed=resolved_seed,
+                has_val_eval=has_val_eval,
+            )
+            del X_train_xgb, y_train_xgb
+            _record_ram("after_xgboost_fit")
 
-    save_split_predictions(
-        reports_dir=resolved_reports_dir,
-        model_slug="xgboost",
-        split_name="test",
-        feature_matrix=feature_matrix,
-        split_indices=test_idx,
-        y_true=y_test,
-        probs=xgb_probs,
-        patient_id_col=patient_id_col,
-        time_col=time_col,
-    )
+            if len(y_val) > 0:
+                xgb_val_probs = xgb_model.predict_proba(X_val_xgb)[:, 1]
+                xgb_thresh, xgb_thresh_src = select_threshold(
+                    y_val,
+                    xgb_val_probs,
+                    strategy=threshold_strategy,
+                    allow_single_class_fallback=allow_fallback,
+                )
+            elif allow_fallback:
+                logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
+                xgb_val_probs = np.empty(0, dtype=np.float32)
+                xgb_thresh, xgb_thresh_src = 0.5, "val:empty_fallback_0.5"
+            else:
+                raise ValueError("Real-data validation split is empty; cannot select threshold.")
 
-    results_dict[
-        "XGBoost"
-    ] = (
-        y_test,
-        xgb_probs
-    )
-    thresholds_dict["XGBoost"] = xgb_thresh
+            save_split_predictions(
+                reports_dir=resolved_reports_dir,
+                model_slug="xgboost",
+                split_name="val",
+                feature_matrix=feature_matrix,
+                split_indices=val_idx,
+                y_true=y_val,
+                probs=xgb_val_probs,
+                patient_id_col=patient_id_col,
+                time_col=time_col,
+            )
 
-    xgb_metrics = (
-        compute_clinical_metrics(
+            logger.info(
+                f"XGBoost threshold selected: {xgb_thresh:.4f} (source={xgb_thresh_src})"
+            )
+
+            del X_val_xgb
+            gc.collect()
+            _record_ram("after_xgboost_val_predict")
+
+            eval_batch_size = 200000
+            xgb_prob_chunks = []
+            for start in range(0, len(test_idx), eval_batch_size):
+                batch_idx = test_idx[start:start + eval_batch_size]
+                X_test_batch = feature_matrix.iloc[batch_idx][feature_cols]
+                xgb_prob_chunks.append(xgb_model.predict_proba(X_test_batch)[:, 1])
+                del X_test_batch
+            xgb_probs = np.concatenate(xgb_prob_chunks) if xgb_prob_chunks else np.empty(0, dtype=np.float32)
+
+            save_split_predictions(
+                reports_dir=resolved_reports_dir,
+                model_slug="xgboost",
+                split_name="test",
+                feature_matrix=feature_matrix,
+                split_indices=test_idx,
+                y_true=y_test,
+                probs=xgb_probs,
+                patient_id_col=patient_id_col,
+                time_col=time_col,
+            )
+            _record_ram("after_xgboost_test_predict")
+
+        results_dict["XGBoost"] = (y_test, xgb_probs)
+        thresholds_dict["XGBoost"] = xgb_thresh
+
+        xgb_metrics = compute_clinical_metrics(
             y_test,
             xgb_probs,
             model_name="XGBoost",
@@ -1939,202 +2402,243 @@ def train_and_evaluate_baselines(
             patient_ids=patient_ids_test,
             times=times_test,
         )
-    )
+        xgb_metrics["train_rows_used"] = int(len(xgb_train_idx))
+        xgb_metrics["subsampled"] = bool(xgb_subsampled)
+        xgb_metrics["subsampling_note"] = xgb_sub_note
+        xgb_metrics["peak_rss_mb"] = round(float(max(ram_samples_mb)), 1)
+        metrics_summary.append(xgb_metrics)
 
-    metrics_summary.append(
-        xgb_metrics
-    )
-
-    logger.info(
-        f"XGBoost Classifier — "
-        f"AUROC: {xgb_metrics['AUROC']:.3f} | "
-        f"AUPRC: {xgb_metrics['AUPRC']:.3f} | "
-        f"F1: {xgb_metrics['F1_Score']:.3f} | "
-        f"Utility: {xgb_metrics['PhysioNet_Utility']}"
-    )
-
-    gc.collect()
-
-    # ==========================================================================
-    # Model 2: Logistic Regression
-    # ==========================================================================
-
-    logger.info(
-        "Training Model 2: Regularized Logistic Regression..."
-    )
-
-    lr_params = models_cfg.get("logistic_regression", {})
-    resolved_lr_max_rows = _parse_max_train_rows(
-        lr_max_train_rows,
-        lr_params.get("max_train_rows", 250000),
-    )
-
-    rng_lr = np.random.default_rng(resolved_seed)
-    lr_train_idx = subsample_keep_all_positives(
-        train_idx,
-        y,
-        max_rows=resolved_lr_max_rows,
-        rng=rng_lr,
-    )
-    if resolved_lr_max_rows is not None and len(lr_train_idx) < len(train_idx):
         logger.info(
-            f"Logistic Regression Row Guard: kept all {int(np.sum(y[lr_train_idx] == 1)):,} positives "
-            f"and subsampled negatives to {len(lr_train_idx):,} / {len(train_idx):,} training rows "
-            f"(cap={resolved_lr_max_rows:,})."
+            f"XGBoost Classifier — "
+            f"AUROC: {xgb_metrics['AUROC']:.3f} | "
+            f"AUPRC: {xgb_metrics['AUPRC']:.3f} | "
+            f"F1: {xgb_metrics['F1_Score']:.3f} | "
+            f"Utility: {xgb_metrics['PhysioNet_Utility']} | "
+            f"Peak RSS: {xgb_metrics['peak_rss_mb']:.1f} MB"
+        )
+        gc.collect()
+
+        # Model 2: Logistic Regression (in-place float32 imputation + scaling)
+        logger.info("Training Model 2: Regularized Logistic Regression...")
+
+        lr_params = models_cfg.get("logistic_regression", {})
+        resolved_lr_max_rows = _parse_max_train_rows(
+            lr_max_train_rows,
+            lr_params.get("max_train_rows", 250000),
         )
 
-    estimate_training_ram_mb(
-        stage="LogisticRegression",
-        current_rss_mb=get_process_ram_mb(),
-        n_train=len(lr_train_idx),
-        n_val=len(val_idx),
-        n_features=len(feature_cols),
-        multiplier=2.5,
-        ram_limit_mb=ram_limit_mb,
-    )
-
-    X_train_lr = feature_matrix.iloc[lr_train_idx][feature_cols]
-    y_train_lr = y[lr_train_idx]
-    X_val_lr_source = feature_matrix.iloc[val_idx][feature_cols]
-
-    # Median imputation learned strictly from training fold
-    col_medians = (
-        X_train_lr
-        .median()
-        .fillna(0.0)
-        .astype(np.float32)
-    )
-
-    X_train_lr_imp = (
-        X_train_lr
-        .fillna(col_medians)
-        .to_numpy(dtype=np.float32)
-    )
-
-    X_val_lr_imp = (
-        X_val_lr_source
-        .fillna(col_medians)
-        .to_numpy(dtype=np.float32)
-    )
-
-    # Sanitize NaNs and infinite values directly on the numpy arrays before scaling
-    X_train_lr_imp = np.nan_to_num(X_train_lr_imp, nan=0.0, posinf=0.0, neginf=0.0)
-    X_val_lr_imp = np.nan_to_num(X_val_lr_imp, nan=0.0, posinf=0.0, neginf=0.0)
-    scaler = StandardScaler()
-
-    X_train_scaled = (
-        scaler.fit_transform(
-            X_train_lr_imp
+        rng_lr = np.random.default_rng(resolved_seed)
+        lr_train_idx = subsample_keep_all_positives(
+            train_idx,
+            y,
+            max_rows=resolved_lr_max_rows,
+            rng=rng_lr,
         )
-    )
+        lr_subsampled = bool(len(lr_train_idx) < len(train_idx))
+        if lr_subsampled:
+            lr_sub_note = (
+                f"Capped at {len(lr_train_idx):,} / {len(train_idx):,} rows "
+                f"(100% of {int(np.sum(y[lr_train_idx] == 1)):,} positives kept)."
+            )
+            logger.info(f"Logistic Regression Row Guard: {lr_sub_note}")
+        else:
+            lr_sub_note = "Uncapped (100% of training rows used)."
 
-    X_val_scaled = (
-        scaler.transform(
-            X_val_lr_imp
-        )
-        if len(X_val_lr_imp) > 0
-        else X_val_lr_imp
-    )
+        lr_kwargs = {
+            "C": float(lr_params.get("C", 0.1)),
+            "solver": lr_params.get("solver", "lbfgs"),
+            "max_iter": int(lr_params.get("max_iter", 1000)),
+            "class_weight": lr_params.get("class_weight", "balanced"),
+            "random_state": int(lr_params.get("random_state", resolved_seed)),
+        }
+        penalty_val = lr_params.get("penalty", "l2")
+        if penalty_val == "l1":
+            lr_kwargs["l1_ratio"] = 1.0
+        elif penalty_val not in (None, "l2"):
+            lr_kwargs["penalty"] = penalty_val
 
-    del X_train_lr
-    del X_train_lr_imp
-    del X_val_lr_source
-    del X_val_lr_imp
+        lr_model = LogisticRegression(**lr_kwargs)
 
-    gc.collect()
+        if use_streaming:
+            assert parquet_source_path is not None
+            estimate_training_ram_mb(
+                stage="LogisticRegression-Streaming",
+                current_rss_mb=get_process_ram_mb(),
+                n_train=len(lr_train_idx),
+                n_val=0,  # val streamed in batches, never held in RAM
+                n_features=len(feature_cols),
+                multiplier=1.25,
+                ram_limit_mb=ram_limit_mb,
+            )
+            lr_train_mask = np.zeros(total_rows, dtype=bool)
+            lr_train_mask[lr_train_idx] = True
 
-    lr_params = models_cfg.get("logistic_regression", {})
-    lr_kwargs = {
-        "C": float(lr_params.get("C", 0.1)),
-        "solver": lr_params.get("solver", "lbfgs"),
-        "max_iter": int(lr_params.get("max_iter", 1000)),
-        "class_weight": lr_params.get("class_weight", "balanced"),
-        "random_state": int(lr_params.get("random_state", resolved_seed)),
-    }
-    penalty_val = lr_params.get("penalty", "l2")
-    if penalty_val == "l1":
-        lr_kwargs["l1_ratio"] = 1.0
-    elif penalty_val not in (None, "l2"):
-        lr_kwargs["penalty"] = penalty_val
+            X_train_lr_arr, y_train_lr = _load_split_float32_from_parquet(
+                parquet_path=parquet_source_path,
+                keep_mask=lr_train_mask,
+                feature_cols=feature_cols,
+                target_col=target_col,
+            )
+            del lr_train_mask
+            col_medians_arr = _in_place_median_impute_float32(X_train_lr_arr)
+            col_medians = pd.Series(col_medians_arr, index=feature_cols, dtype=np.float32)
 
-    lr_model = LogisticRegression(**lr_kwargs)
+            scaler = StandardScaler(copy=False)
+            scaler.fit_transform(X_train_lr_arr)
+            lr_model.fit(X_train_lr_arr, y_train_lr)
+            del X_train_lr_arr, y_train_lr
+            gc.collect()
+            _record_ram("after_lr_fit")
 
-    lr_model.fit(
-        X_train_scaled,
-        y_train_lr
-    )
-    _record_ram("after_lr_fit")
-    del X_train_scaled
-    gc.collect()
+            def _lr_predict_batch_fn(X_batch: np.ndarray) -> np.ndarray:
+                _in_place_median_impute_float32(X_batch, medians=col_medians_arr)
+                scaler.transform(X_batch)
+                return lr_model.predict_proba(X_batch)[:, 1]
 
-    # Select threshold strictly on validation set (never on test set)
-    if len(y_val) > 0:
-        lr_val_probs = lr_model.predict_proba(X_val_scaled)[:, 1]
-        lr_thresh, lr_thresh_src = select_threshold(
-            y_val,
-            lr_val_probs,
-            strategy=threshold_strategy,
-            allow_single_class_fallback=allow_fallback,
-        )
-    elif allow_fallback:
-        logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
-        lr_val_probs = np.empty(0, dtype=np.float32)
-        lr_thresh, lr_thresh_src = 0.5, "val:empty_fallback_0.5"
-    else:
-        raise ValueError("Real-data validation split is empty; cannot select threshold.")
+            if len(y_val) > 0:
+                lr_val_probs = _predict_and_stream_parquet(
+                    reports_dir=resolved_reports_dir,
+                    model_slug="logistic_regression",
+                    split_name="val",
+                    parquet_path=parquet_source_path,
+                    keep_mask=val_mask,
+                    feature_cols=feature_cols,
+                    patient_id_col=patient_id_col,
+                    time_col=time_col,
+                    target_col=target_col,
+                    predict_fn=_lr_predict_batch_fn,
+                )
+                lr_thresh, lr_thresh_src = select_threshold(
+                    y_val,
+                    lr_val_probs,
+                    strategy=threshold_strategy,
+                    allow_single_class_fallback=allow_fallback,
+                )
+            elif allow_fallback:
+                logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
+                lr_val_probs = np.empty(0, dtype=np.float32)
+                lr_thresh, lr_thresh_src = 0.5, "val:empty_fallback_0.5"
+                _predict_and_stream_parquet(
+                    reports_dir=resolved_reports_dir,
+                    model_slug="logistic_regression",
+                    split_name="val",
+                    parquet_path=parquet_source_path,
+                    keep_mask=val_mask,
+                    feature_cols=feature_cols,
+                    patient_id_col=patient_id_col,
+                    time_col=time_col,
+                    target_col=target_col,
+                    predict_fn=lambda Xb: np.empty(0, dtype=np.float32),
+                )
+            else:
+                raise ValueError("Real-data validation split is empty; cannot select threshold.")
+            _record_ram("after_lr_val_predict")
 
-    save_split_predictions(
-        reports_dir=resolved_reports_dir,
-        model_slug="logistic_regression",
-        split_name="val",
-        feature_matrix=feature_matrix,
-        split_indices=val_idx,
-        y_true=y_val,
-        probs=lr_val_probs,
-        patient_id_col=patient_id_col,
-        time_col=time_col,
-    )
+            logger.info(
+                f"Logistic Regression threshold selected: {lr_thresh:.4f} (source={lr_thresh_src})"
+            )
 
-    del X_val_scaled
-    gc.collect()
+            lr_probs = _predict_and_stream_parquet(
+                reports_dir=resolved_reports_dir,
+                model_slug="logistic_regression",
+                split_name="test",
+                parquet_path=parquet_source_path,
+                keep_mask=test_mask,
+                feature_cols=feature_cols,
+                patient_id_col=patient_id_col,
+                time_col=time_col,
+                target_col=target_col,
+                predict_fn=_lr_predict_batch_fn,
+            )
+            _record_ram("after_lr_test_predict")
+        else:
+            assert feature_matrix is not None
+            estimate_training_ram_mb(
+                stage="LogisticRegression-InMemory",
+                current_rss_mb=get_process_ram_mb(),
+                n_train=len(lr_train_idx),
+                n_val=len(val_idx),
+                n_features=len(feature_cols),
+                multiplier=1.6,
+                ram_limit_mb=ram_limit_mb,
+            )
 
-    logger.info(
-        f"Logistic Regression threshold selected: {lr_thresh:.4f} (source={lr_thresh_src})"
-    )
+            X_train_lr_arr = feature_matrix.iloc[lr_train_idx][feature_cols].to_numpy(dtype=np.float32, copy=True)
+            y_train_lr = y[lr_train_idx]
+            col_medians_arr = _in_place_median_impute_float32(X_train_lr_arr)
+            col_medians = pd.Series(col_medians_arr, index=feature_cols, dtype=np.float32)
 
-    lr_prob_chunks = []
-    for start in range(0, len(test_idx), eval_batch_size):
-        batch_idx = test_idx[start:start + eval_batch_size]
-        X_test_batch = feature_matrix.iloc[batch_idx][feature_cols]
-        X_test_imp = X_test_batch.fillna(col_medians).to_numpy(dtype=np.float32)
-        X_test_imp = np.nan_to_num(X_test_imp, nan=0.0, posinf=0.0, neginf=0.0)
-        X_test_scaled_batch = scaler.transform(X_test_imp)
-        lr_prob_chunks.append(lr_model.predict_proba(X_test_scaled_batch)[:, 1])
-        del X_test_batch, X_test_imp, X_test_scaled_batch
-    lr_probs = np.concatenate(lr_prob_chunks) if lr_prob_chunks else np.empty(0, dtype=np.float32)
+            scaler = StandardScaler(copy=False)
+            scaler.fit_transform(X_train_lr_arr)
+            lr_model.fit(X_train_lr_arr, y_train_lr)
+            del X_train_lr_arr, y_train_lr
+            gc.collect()
+            _record_ram("after_lr_fit")
 
-    save_split_predictions(
-        reports_dir=resolved_reports_dir,
-        model_slug="logistic_regression",
-        split_name="test",
-        feature_matrix=feature_matrix,
-        split_indices=test_idx,
-        y_true=y_test,
-        probs=lr_probs,
-        patient_id_col=patient_id_col,
-        time_col=time_col,
-    )
+            if len(y_val) > 0:
+                X_val_lr_arr = feature_matrix.iloc[val_idx][feature_cols].to_numpy(dtype=np.float32, copy=True)
+                _in_place_median_impute_float32(X_val_lr_arr, medians=col_medians_arr)
+                scaler.transform(X_val_lr_arr)
+                lr_val_probs = lr_model.predict_proba(X_val_lr_arr)[:, 1]
+                del X_val_lr_arr
+                lr_thresh, lr_thresh_src = select_threshold(
+                    y_val,
+                    lr_val_probs,
+                    strategy=threshold_strategy,
+                    allow_single_class_fallback=allow_fallback,
+                )
+            elif allow_fallback:
+                logger.warning("LOUD WARNING: Validation split is empty; falling back to threshold=0.5.")
+                lr_val_probs = np.empty(0, dtype=np.float32)
+                lr_thresh, lr_thresh_src = 0.5, "val:empty_fallback_0.5"
+            else:
+                raise ValueError("Real-data validation split is empty; cannot select threshold.")
 
-    results_dict[
-        "Logistic Regression"
-    ] = (
-        y_test,
-        lr_probs
-    )
-    thresholds_dict["Logistic Regression"] = lr_thresh
+            save_split_predictions(
+                reports_dir=resolved_reports_dir,
+                model_slug="logistic_regression",
+                split_name="val",
+                feature_matrix=feature_matrix,
+                split_indices=val_idx,
+                y_true=y_val,
+                probs=lr_val_probs,
+                patient_id_col=patient_id_col,
+                time_col=time_col,
+            )
+            _record_ram("after_lr_val_predict")
 
-    lr_metrics = (
-        compute_clinical_metrics(
+            logger.info(
+                f"Logistic Regression threshold selected: {lr_thresh:.4f} (source={lr_thresh_src})"
+            )
+
+            eval_batch_size = 200000
+            lr_prob_chunks = []
+            for start in range(0, len(test_idx), eval_batch_size):
+                batch_idx = test_idx[start:start + eval_batch_size]
+                X_test_arr = feature_matrix.iloc[batch_idx][feature_cols].to_numpy(dtype=np.float32, copy=True)
+                _in_place_median_impute_float32(X_test_arr, medians=col_medians_arr)
+                scaler.transform(X_test_arr)
+                lr_prob_chunks.append(lr_model.predict_proba(X_test_arr)[:, 1])
+                del X_test_arr
+            lr_probs = np.concatenate(lr_prob_chunks) if lr_prob_chunks else np.empty(0, dtype=np.float32)
+
+            save_split_predictions(
+                reports_dir=resolved_reports_dir,
+                model_slug="logistic_regression",
+                split_name="test",
+                feature_matrix=feature_matrix,
+                split_indices=test_idx,
+                y_true=y_test,
+                probs=lr_probs,
+                patient_id_col=patient_id_col,
+                time_col=time_col,
+            )
+            _record_ram("after_lr_test_predict")
+
+        results_dict["Logistic Regression"] = (y_test, lr_probs)
+        thresholds_dict["Logistic Regression"] = lr_thresh
+
+        lr_metrics = compute_clinical_metrics(
             y_test,
             lr_probs,
             model_name="Logistic Regression",
@@ -2143,25 +2647,26 @@ def train_and_evaluate_baselines(
             patient_ids=patient_ids_test,
             times=times_test,
         )
-    )
+        lr_metrics["train_rows_used"] = int(len(lr_train_idx))
+        lr_metrics["subsampled"] = bool(lr_subsampled)
+        lr_metrics["subsampling_note"] = lr_sub_note
+        lr_metrics["peak_rss_mb"] = round(float(max(ram_samples_mb)), 1)
+        metrics_summary.append(lr_metrics)
 
-    metrics_summary.append(
-        lr_metrics
-    )
+        logger.info(
+            f"Logistic Regression — "
+            f"AUROC: {lr_metrics['AUROC']:.3f} | "
+            f"AUPRC: {lr_metrics['AUPRC']:.3f} | "
+            f"F1: {lr_metrics['F1_Score']:.3f} | "
+            f"Utility: {lr_metrics['PhysioNet_Utility']} | "
+            f"Peak RSS: {lr_metrics['peak_rss_mb']:.1f} MB"
+        )
+        gc.collect()
+    finally:
+        if temp_spill_dir_obj is not None:
+            temp_spill_dir_obj.cleanup()
 
-    logger.info(
-        f"Logistic Regression — "
-        f"AUROC: {lr_metrics['AUROC']:.3f} | "
-        f"AUPRC: {lr_metrics['AUPRC']:.3f} | "
-        f"F1: {lr_metrics['F1_Score']:.3f} | "
-        f"Utility: {lr_metrics['PhysioNet_Utility']}"
-    )
-
-    gc.collect()
-
-    # ==========================================================================
     # 5. Export Reports
-    # ==========================================================================
 
     resolved_figures_dir.mkdir(
         parents=True,
@@ -2229,9 +2734,7 @@ def train_and_evaluate_baselines(
         dpi=dpi
     )
 
-    # ==========================================================================
     # Save models
-    # ==========================================================================
 
     resolved_models_dir.mkdir(
         parents=True,
@@ -2284,9 +2787,7 @@ def train_and_evaluate_baselines(
     }
 
 
-# ==============================================================================
 # Main
-# ==============================================================================
 
 if __name__ == "__main__":
 

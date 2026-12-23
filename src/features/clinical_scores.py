@@ -1,13 +1,4 @@
-"""
-src/features/clinical_scores.py
-================================================================================
-CareTrajectory — Clinical Risk Indices & Physiological Derivations
-
-Computes validated bedside clinical indicators and composite physiological indices
-from continuous vital signs and laboratory measurements. All operations are
-fully vectorized, strictly non-lookahead, and numerically stabilized.
-================================================================================
-"""
+"""Bedside clinical risk indices (non-lookahead, float32)."""
 
 from typing import List, Optional
 import numpy as np
@@ -100,7 +91,7 @@ def compute_pao2_fio2_ratio(df: pd.DataFrame, epsilon: float = 1e-6) -> pd.Serie
     if "FiO2" not in df.columns:
         return pd.Series(np.nan, index=df.index, dtype=np.float32)
     
-    # Try PaO2 if present, or infer from SaO2/O2Sat via Severinghaus inversion approximation if absent
+    # Fall back to SaO2/O2Sat when PaO2 is unavailable
     if "PaO2" in df.columns:
         pao2 = df["PaO2"]
     elif "SaO2" in df.columns:
@@ -111,7 +102,6 @@ def compute_pao2_fio2_ratio(df: pd.DataFrame, epsilon: float = 1e-6) -> pd.Serie
         return pd.Series(np.nan, index=df.index, dtype=np.float32)
     
     fio2 = df["FiO2"].copy()
-    # Normalize FiO2 percentage if scaled > 1.0 (e.g., 21.0 -> 0.21)
     fio2_normalized = np.where(fio2 > 1.0, fio2 / 100.0, fio2)
     fio2_normalized = np.where(fio2_normalized <= 0.0, np.nan, fio2_normalized)
     
@@ -131,27 +121,23 @@ def compute_sirs_score(df: pd.DataFrame) -> pd.DataFrame:
     """
     sirs_df = pd.DataFrame(index=df.index)
     
-    # Criterion 1: Temperature
     if "Temp" in df.columns:
         sirs_df["sirs_temp"] = ((df["Temp"] > 38.3) | (df["Temp"] < 36.0)).astype(np.float32)
     else:
         sirs_df["sirs_temp"] = 0.0
-        
-    # Criterion 2: Heart Rate
+
     if "HR" in df.columns:
         sirs_df["sirs_hr"] = (df["HR"] > 90.0).astype(np.float32)
     else:
         sirs_df["sirs_hr"] = 0.0
-        
-    # Criterion 3: Respiratory Rate / PaCO2
+
     crit_resp = pd.Series(False, index=df.index)
     if "Resp" in df.columns:
         crit_resp = crit_resp | (df["Resp"] > 20.0)
     if "PaCO2" in df.columns:
         crit_resp = crit_resp | (df["PaCO2"] < 32.0)
     sirs_df["sirs_resp"] = crit_resp.astype(np.float32)
-    
-    # Criterion 4: White Blood Cell count
+
     if "WBC" in df.columns:
         sirs_df["sirs_wbc"] = ((df["WBC"] > 12.0) | (df["WBC"] < 4.0)).astype(np.float32)
     else:
@@ -203,13 +189,11 @@ def compute_all_clinical_scores(df: pd.DataFrame) -> pd.DataFrame:
     scores["score_imputed_map"] = compute_imputed_map(df)
     scores["score_bun_cr_ratio"] = compute_bun_creatinine_ratio(df)
     scores["score_pf_ratio"] = compute_pao2_fio2_ratio(df)
-    
-    # Merge SIRS criteria
+
     sirs_df = compute_sirs_score(df)
     for col in sirs_df.columns:
         scores[col] = sirs_df[col]
-        
-    # Merge qSOFA criteria
+
     qsofa_df = compute_qsofa_score(df)
     for col in qsofa_df.columns:
         scores[col] = qsofa_df[col]

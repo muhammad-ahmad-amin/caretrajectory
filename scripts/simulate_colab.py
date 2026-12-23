@@ -174,20 +174,25 @@ def run_simulation() -> None:
             ns["EXPECTED_B"] = 40
             ns["MAX_FILES"] = 20
             ns["CHUNK_SIZE"] = 20
+            ns["N_TRIALS"] = 2
+            ns["N_FOLDS"] = 3
+            ns["TUNE_MINUTES"] = 1.0
             ns["BACKGROUND_SYNC_INTERVAL_SEC"] = 2
             ns["RUN_MODE"] = "all"
             ns["XGB_DEVICE"] = "cuda"
 
-            # Steps 3 through 11
+            # Steps 3 through 11 (includes Part 2 tabular + report cell!)
             for cid in [
                 "ct-03-helpers-code",
                 "ct-04-setup-code",
                 "ct-05-preflight-code",
                 "ct-06-stage-data-code",
                 "ct-07-restore-code",
+                "ct-07b-cache-check-code",
                 "ct-08-trial-code",
                 "ct-09-full-code",
                 "ct-10-cross-code",
+                "ct-10b-part2-code",
                 "ct-11-results-code",
             ]:
                 exec_cell(cid)
@@ -204,8 +209,30 @@ def run_simulation() -> None:
             assert (drive_out / "reports" / "full" / "splits.json").exists()
             assert (drive_out / "reports" / "full" / "predictions_xgboost_test.parquet").exists()
             assert (drive_out / "reports" / "full" / "predictions_logistic_regression_val.parquet").exists()
+            assert (drive_out / "reports" / "full" / "tabular_evaluation.json").exists()
+            assert (drive_out / "reports" / "full" / "cv_5fold_results.json").exists()
+            assert (drive_out / "reports" / "full" / "lead_time_metrics.json").exists()
+            assert (drive_out / "reports" / "final" / "FINAL_REPORT.md").exists()
             assert (drive_out / "reports" / "cross_hospital" / "baseline_metrics.json").exists()
             assert (drive_out / "data_processed" / "full" / "checkpoints" / "manifest.json").exists()
+
+            # Simulate Sequence Colab notebook end-to-end reusing staged data & Drive splits
+            print("\n==================== SIMULATE SEQUENCE NOTEBOOK ====================")
+            seq_nb = nbformat.read(REPO_ROOT / "notebooks" / "caretrajectory_colab_sequence.ipynb", as_version=4)
+            seq_cells = {c["id"]: c["source"] for c in seq_nb["cells"] if c["cell_type"] == "code"}
+            ns_seq: dict = {"__name__": "__main__"}
+            for cid in ("cts-01-runtime-code", "cts-02-config-code"):
+                exec(compile(seq_cells[cid], cid, "exec"), ns_seq)
+            ns_seq["REPO_URL"] = str(origin_repo)
+            ns_seq["EXPECTED_A"] = 40
+            ns_seq["EXPECTED_B"] = 40
+            ns_seq["MAX_EPOCHS"] = 2
+            ns_seq["BATCH_SIZE"] = 16
+            ns_seq["MAX_MINUTES"] = 2.0
+            for cid in ("cts-03-setup-code", "cts-04-stage-code", "cts-05-train-code", "cts-06-bundle-code"):
+                exec(compile(seq_cells[cid], cid, "exec"), ns_seq)
+            assert (drive_out / "reports" / "full" / "predictions_gru_test.parquet").exists()
+            assert (drive_out / "caretrajectory_final_bundle.zip").exists()
 
             # Simulate disconnect: wipe local data_processed, restore from Drive, and resume Full run
             print("\n==================== SIMULATE DISCONNECT & RESUME ====================")

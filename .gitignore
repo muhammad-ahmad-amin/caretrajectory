@@ -1,14 +1,46 @@
+# Datasets & generated feature caches
 data/
 dataset/
 data_processed/
+
+# Secrets & local environment files
+.env
+.env.*
+*.pem
+*.key
+
+# Model checkpoints, logs & local trial artifacts
+/models/
+*.joblib
 experiments/
-models/
 logs/
-__pycache__/
-*.pyc
-.ipynb_checkpoints/
-.DS_Store
+reports/trial/
+
+# Virtual environments
+.venv/
 venv/
 venv_pd2/
-.venv/
+env/
 
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Jupyter & archives
+.ipynb_checkpoints/
+*.zip
+*.tar.gz
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
