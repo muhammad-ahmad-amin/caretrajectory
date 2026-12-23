@@ -1,0 +1,899 @@
+{
+  "generated_utc": "2026-12-22T11:04:06.356303+00:00",
+  "git_commit": "unknown",
+  "package_versions": {
+    "numpy": "2.5.5",
+    "pandas": "3.1.2",
+    "scikit-learn": "1.10.0",
+    "xgboost": "3.4.1",
+    "lightgbm": "4.7.0",
+    "optuna": "5.1.0",
+    "shap": "0.54.1",
+    "pyarrow": "26.0.1"
+  },
+  "dataset_splits": {
+    "seed": 42,
+    "train_patients": 28234,
+    "val_patients": 6049,
+    "test_patients": 6053
+  },
+  "model_comparison": [
+    {
+      "stage": "in_hospital_baseline",
+      "model": "XGBoost",
+      "AUROC": 0.8273,
+      "AUPRC": 0.1003,
+      "PhysioNet_Utility": 0.269,
+      "Brier_Score": 0.131,
+      "threshold": 0.7164,
+      "threshold_source": "val:f1_optimal",
+      "train_rows_used": 1088449,
+      "subsampled": false,
+      "peak_rss_mb": 911.2
+    },
+    {
+      "stage": "in_hospital_baseline",
+      "model": "Logistic Regression",
+      "AUROC": 0.7733,
+      "AUPRC": 0.0769,
+      "PhysioNet_Utility": 0.1886,
+      "Brier_Score": 0.1853,
+      "threshold": 0.8668,
+      "threshold_source": "val:f1_optimal",
+      "train_rows_used": 250000,
+      "subsampled": true,
+      "peak_rss_mb": 915.0
+    },
+    {
+      "stage": "in_hospital_distillation_max_utility",
+      "model": "Full (Vitals+Labs)",
+      "AUROC": 0.8273,
+      "AUPRC": 0.1003,
+      "PhysioNet_Utility": 0.376,
+      "Brier_Score": 0.131,
+      "threshold": 0.49,
+      "threshold_source": "val:max_utility"
+    },
+    {
+      "stage": "in_hospital_distillation_max_utility",
+      "model": "Vitals-Only (Direct)",
+      "AUROC": 0.7509,
+      "AUPRC": 0.0687,
+      "PhysioNet_Utility": 0.2393,
+      "Brier_Score": 0.1704,
+      "threshold": 0.5575,
+      "threshold_source": "val:max_utility"
+    },
+    {
+      "stage": "in_hospital_distillation_max_utility",
+      "model": "Vitals-Only (Distilled)",
+      "AUROC": 0.7593,
+      "AUPRC": 0.07,
+      "PhysioNet_Utility": 0.2464,
+      "Brier_Score": 0.0174,
+      "threshold": 0.0222,
+      "threshold_source": "val:max_utility"
+    },
+    {
+      "stage": "cross_hospital_A_to_B",
+      "model": "XGBoost",
+      "AUROC": 0.7346,
+      "AUPRC": 0.0476,
+      "PhysioNet_Utility": 0.0405,
+      "Brier_Score": 0.0734,
+      "threshold": 0.6948,
+      "threshold_source": "val:f1_optimal"
+    },
+    {
+      "stage": "cross_hospital_A_to_B",
+      "model": "Logistic Regression",
+      "AUROC": 0.6716,
+      "AUPRC": 0.0323,
+      "PhysioNet_Utility": 0.0685,
+      "Brier_Score": 0.2325,
+      "threshold": 0.866,
+      "threshold_source": "val:f1_optimal"
+    }
+  ],
+  "cv_5fold": null,
+  "optuna_best": null,
+  "calibration_and_ensemble": null,
+  "distillation": {
+    "alpha": 0.5,
+    "threshold_strategy": "max_utility",
+    "feature_counts": {
+      "full_total": 533,
+      "vitals_only_total": 144,
+      "by_group": {
+        "vitals": 120,
+        "labs": 330,
+        "clinical_scores_vitals": 10,
+        "clinical_scores_labs": 6,
+        "missingness_vitals": 9,
+        "missingness_labs": 53,
+        "demographics": 5,
+        "other": 0
+      }
+    },
+    "models": [
+      {
+        "model_name": "Full (Vitals+Labs)",
+        "test_rows": 232720,
+        "test_positives": 4221,
+        "prevalence": 0.0181,
+        "AUROC": 0.8273,
+        "AUPRC": 0.1003,
+        "threshold": 0.49,
+        "threshold_source": "val:max_utility",
+        "Accuracy": 0.8081,
+        "Balanced_Accuracy": 0.7382,
+        "Sensitivity_Recall": 0.6657,
+        "Specificity": 0.8108,
+        "Precision_PPV": 0.061,
+        "F1_Score": 0.1118,
+        "Brier_Score": 0.131,
+        "PhysioNet_Utility": 0.376,
+        "Approx_Row_Utility": -0.1807,
+        "TP": 2810,
+        "FP": 43238,
+        "TN": 185261,
+        "FN": 1411,
+        "lead_time": {
+          "septic_patients": 441,
+          "septic_alerted": 388,
+          "septic_missed": 53,
+          "pct_septic_alerted": 87.98,
+          "median_lead_hours_before_t_sepsis": 29.0,
+          "iqr_lead_hours": 67.25,
+          "q25_lead_hours": 8.0,
+          "q75_lead_hours": 75.25,
+          "pct_alerted_ge_6h_early": 71.88,
+          "non_septic_patients": 5612,
+          "non_septic_hours": 207047,
+          "non_septic_false_alarms": 30632,
+          "false_alarms_per_non_septic_patient_day": 3.551
+        }
+      },
+      {
+        "model_name": "Vitals-Only (Direct)",
+        "test_rows": 232720,
+        "test_positives": 4221,
+        "prevalence": 0.0181,
+        "AUROC": 0.7509,
+        "AUPRC": 0.0687,
+        "threshold": 0.5575,
+        "threshold_source": "val:max_utility",
+        "Accuracy": 0.8237,
+        "Balanced_Accuracy": 0.6676,
+        "Sensitivity_Recall": 0.5056,
+        "Specificity": 0.8296,
+        "Precision_PPV": 0.0519,
+        "F1_Score": 0.0942,
+        "Brier_Score": 0.1704,
+        "PhysioNet_Utility": 0.2393,
+        "Approx_Row_Utility": -0.4502,
+        "TP": 2134,
+        "FP": 38944,
+        "TN": 189555,
+        "FN": 2087,
+        "lead_time": {
+          "septic_patients": 441,
+          "septic_alerted": 355,
+          "septic_missed": 86,
+          "pct_septic_alerted": 80.5,
+          "median_lead_hours_before_t_sepsis": 27.0,
+          "iqr_lead_hours": 66.5,
+          "q25_lead_hours": 6.0,
+          "q75_lead_hours": 72.5,
+          "pct_alerted_ge_6h_early": 62.13,
+          "non_septic_patients": 5612,
+          "non_septic_hours": 207047,
+          "non_septic_false_alarms": 31411,
+          "false_alarms_per_non_septic_patient_day": 3.641
+        }
+      },
+      {
+        "model_name": "Vitals-Only (Distilled)",
+        "test_rows": 232720,
+        "test_positives": 4221,
+        "prevalence": 0.0181,
+        "AUROC": 0.7593,
+        "AUPRC": 0.07,
+        "threshold": 0.0222,
+        "threshold_source": "val:max_utility",
+        "Accuracy": 0.7854,
+        "Balanced_Accuracy": 0.6831,
+        "Sensitivity_Recall": 0.5769,
+        "Specificity": 0.7893,
+        "Precision_PPV": 0.0481,
+        "F1_Score": 0.0889,
+        "Brier_Score": 0.0174,
+        "PhysioNet_Utility": 0.2464,
+        "Approx_Row_Utility": -0.4166,
+        "TP": 2435,
+        "FP": 48147,
+        "TN": 180352,
+        "FN": 1786,
+        "lead_time": {
+          "septic_patients": 441,
+          "septic_alerted": 372,
+          "septic_missed": 69,
+          "pct_septic_alerted": 84.35,
+          "median_lead_hours_before_t_sepsis": 27.5,
+          "iqr_lead_hours": 68.0,
+          "q25_lead_hours": 7.0,
+          "q75_lead_hours": 75.0,
+          "pct_alerted_ge_6h_early": 68.25,
+          "non_septic_patients": 5612,
+          "non_septic_hours": 207047,
+          "non_septic_false_alarms": 39168,
+          "false_alarms_per_non_septic_patient_day": 4.54
+        }
+      }
+    ],
+    "retention_vs_full": {
+      "vitals_direct": {
+        "auroc_ratio": 0.9077,
+        "auprc_ratio": 0.6849,
+        "utility_ratio": 0.6364
+      },
+      "vitals_distilled": {
+        "auroc_ratio": 0.9178,
+        "auprc_ratio": 0.6979,
+        "utility_ratio": 0.6553
+      }
+    }
+  },
+  "alarm_policy_summary_present": true,
+  "cross_hospital_alarm_policy_present": true,
+  "cross_hospital_tabular": null,
+  "lead_time": {
+    "septic_patients": 441,
+    "septic_alerted": 397,
+    "septic_missed": 44,
+    "pct_septic_alerted": 90.02,
+    "median_lead_hours_before_t_sepsis": 30.0,
+    "iqr_lead_hours": 67.0,
+    "q25_lead_hours": 9.0,
+    "q75_lead_hours": 76.0,
+    "pct_alerted_ge_6h_early": 78.23,
+    "non_septic_patients": 5612,
+    "non_septic_hours": 207047,
+    "non_septic_false_alarms": 33038,
+    "false_alarms_per_non_septic_patient_day": 3.83,
+    "model_slug": "lightgbm",
+    "threshold": 0.49,
+    "threshold_source": "val:max_utility"
+  },
+  "hospital_breakdown": {
+    "model_slug": "lightgbm",
+    "threshold": 0.49,
+    "hospitals": {
+      "training_setA": {
+        "model_name": "lightgbm_training_setA",
+        "test_rows": 120361,
+        "test_positives": 2577,
+        "prevalence": 0.0214,
+        "AUROC": 0.8029,
+        "AUPRC": 0.1004,
+        "threshold": 0.49,
+        "threshold_source": "val:max_utility",
+        "Accuracy": 0.7367,
+        "Balanced_Accuracy": 0.7264,
+        "Sensitivity_Recall": 0.7156,
+        "Specificity": 0.7371,
+        "Precision_PPV": 0.0562,
+        "F1_Score": 0.1042,
+        "Brier_Score": 0.1581,
+        "PhysioNet_Utility": 0.3811,
+        "Approx_Row_Utility": -0.1696,
+        "TP": 1844,
+        "FP": 30960,
+        "TN": 86824,
+        "FN": 733
+      },
+      "training_setB": {
+        "model_name": "lightgbm_training_setB",
+        "test_rows": 112359,
+        "test_positives": 1644,
+        "prevalence": 0.0146,
+        "AUROC": 0.8504,
+        "AUPRC": 0.1139,
+        "threshold": 0.49,
+        "threshold_source": "val:max_utility",
+        "Accuracy": 0.8633,
+        "Balanced_Accuracy": 0.7458,
+        "Sensitivity_Recall": 0.6247,
+        "Specificity": 0.8668,
+        "Precision_PPV": 0.0651,
+        "F1_Score": 0.1179,
+        "Brier_Score": 0.092,
+        "PhysioNet_Utility": 0.3623,
+        "Approx_Row_Utility": -0.199,
+        "TP": 1027,
+        "FP": 14744,
+        "TN": 95971,
+        "FN": 617
+      }
+    }
+  },
+  "shap": {
+    "model_explained": "xgboost_baseline",
+    "output_tag": "full",
+    "num_features": 533,
+    "sample_rows": 10000,
+    "sample_positives": 181,
+    "group_share_pct": {
+      "vitals": 28.73,
+      "labs": 41.72,
+      "clinical_scores_vitals": 1.59,
+      "clinical_scores_labs": 0.4,
+      "missingness_vitals": 0.4,
+      "missingness_labs": 19.12,
+      "demographics": 8.04,
+      "other": 0.0
+    },
+    "missingness_total_share_pct": 19.52,
+    "top20_features": [
+      {
+        "feature": "FiO2_meas_count_6h",
+        "mean_abs_shap": 0.341276,
+        "group": "missingness_labs",
+        "is_missingness_feature": true
+      },
+      {
+        "feature": "Lactate_hours_since_last_meas",
+        "mean_abs_shap": 0.303115,
+        "group": "missingness_labs",
+        "is_missingness_feature": true
+      },
+      {
+        "feature": "HospAdmTime",
+        "mean_abs_shap": 0.180266,
+        "group": "demographics",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Temp_max_6h",
+        "mean_abs_shap": 0.139317,
+        "group": "vitals",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Unit1",
+        "mean_abs_shap": 0.091918,
+        "group": "demographics",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Lactate_min_24h",
+        "mean_abs_shap": 0.0909,
+        "group": "labs",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Resp_mean_24h",
+        "mean_abs_shap": 0.080337,
+        "group": "vitals",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "WBC_max_24h",
+        "mean_abs_shap": 0.070614,
+        "group": "labs",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "HR_max_6h",
+        "mean_abs_shap": 0.063833,
+        "group": "vitals",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "BUN_max_6h",
+        "mean_abs_shap": 0.056787,
+        "group": "labs",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Calcium_max_24h",
+        "mean_abs_shap": 0.052064,
+        "group": "labs",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Resp_min_24h",
+        "mean_abs_shap": 0.04667,
+        "group": "vitals",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Lactate_max_12h",
+        "mean_abs_shap": 0.043026,
+        "group": "labs",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "AST_min_24h",
+        "mean_abs_shap": 0.042735,
+        "group": "labs",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Hgb_max_24h",
+        "mean_abs_shap": 0.04132,
+        "group": "labs",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Alkalinephos_max_12h",
+        "mean_abs_shap": 0.038056,
+        "group": "labs",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Potassium_mean_24h",
+        "mean_abs_shap": 0.037173,
+        "group": "labs",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "SBP_max_24h",
+        "mean_abs_shap": 0.036787,
+        "group": "vitals",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "Temp_max_24h",
+        "mean_abs_shap": 0.036213,
+        "group": "vitals",
+        "is_missingness_feature": false
+      },
+      {
+        "feature": "DBP_min_24h",
+        "mean_abs_shap": 0.035747,
+        "group": "vitals",
+        "is_missingness_feature": false
+      }
+    ],
+    "missingness_features_in_top20": [
+      "FiO2_meas_count_6h",
+      "Lactate_hours_since_last_meas"
+    ],
+    "clinical_note": "Missingness, measurement-count, and hours-since-measured features reflect clinician lab-ordering and bedside monitoring frequency (care-process signals) rather than direct physiology."
+  },
+  "shap_comparative": {
+    "full": {
+      "model_explained": "xgboost_baseline",
+      "output_tag": "full",
+      "num_features": 533,
+      "sample_rows": 10000,
+      "sample_positives": 181,
+      "group_share_pct": {
+        "vitals": 28.73,
+        "labs": 41.72,
+        "clinical_scores_vitals": 1.59,
+        "clinical_scores_labs": 0.4,
+        "missingness_vitals": 0.4,
+        "missingness_labs": 19.12,
+        "demographics": 8.04,
+        "other": 0.0
+      },
+      "missingness_total_share_pct": 19.52,
+      "top20_features": [
+        {
+          "feature": "FiO2_meas_count_6h",
+          "mean_abs_shap": 0.341276,
+          "group": "missingness_labs",
+          "is_missingness_feature": true
+        },
+        {
+          "feature": "Lactate_hours_since_last_meas",
+          "mean_abs_shap": 0.303115,
+          "group": "missingness_labs",
+          "is_missingness_feature": true
+        },
+        {
+          "feature": "HospAdmTime",
+          "mean_abs_shap": 0.180266,
+          "group": "demographics",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Temp_max_6h",
+          "mean_abs_shap": 0.139317,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Unit1",
+          "mean_abs_shap": 0.091918,
+          "group": "demographics",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Lactate_min_24h",
+          "mean_abs_shap": 0.0909,
+          "group": "labs",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Resp_mean_24h",
+          "mean_abs_shap": 0.080337,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "WBC_max_24h",
+          "mean_abs_shap": 0.070614,
+          "group": "labs",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "HR_max_6h",
+          "mean_abs_shap": 0.063833,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "BUN_max_6h",
+          "mean_abs_shap": 0.056787,
+          "group": "labs",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Calcium_max_24h",
+          "mean_abs_shap": 0.052064,
+          "group": "labs",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Resp_min_24h",
+          "mean_abs_shap": 0.04667,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Lactate_max_12h",
+          "mean_abs_shap": 0.043026,
+          "group": "labs",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "AST_min_24h",
+          "mean_abs_shap": 0.042735,
+          "group": "labs",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Hgb_max_24h",
+          "mean_abs_shap": 0.04132,
+          "group": "labs",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Alkalinephos_max_12h",
+          "mean_abs_shap": 0.038056,
+          "group": "labs",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Potassium_mean_24h",
+          "mean_abs_shap": 0.037173,
+          "group": "labs",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "SBP_max_24h",
+          "mean_abs_shap": 0.036787,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Temp_max_24h",
+          "mean_abs_shap": 0.036213,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "DBP_min_24h",
+          "mean_abs_shap": 0.035747,
+          "group": "vitals",
+          "is_missingness_feature": false
+        }
+      ],
+      "missingness_features_in_top20": [
+        "FiO2_meas_count_6h",
+        "Lactate_hours_since_last_meas"
+      ],
+      "clinical_note": "Missingness, measurement-count, and hours-since-measured features reflect clinician lab-ordering and bedside monitoring frequency (care-process signals) rather than direct physiology.",
+      "display_label": "Full (Vitals+Labs)"
+    },
+    "vitals_direct": {
+      "model_explained": "vitals_direct_xgboost",
+      "output_tag": "vitals_direct",
+      "num_features": 144,
+      "sample_rows": 10000,
+      "sample_positives": 181,
+      "group_share_pct": {
+        "vitals": 75.3,
+        "labs": 0.0,
+        "clinical_scores_vitals": 4.13,
+        "clinical_scores_labs": 0.0,
+        "missingness_vitals": 0.62,
+        "missingness_labs": 0.0,
+        "demographics": 19.95,
+        "other": 0.0
+      },
+      "missingness_total_share_pct": 0.62,
+      "top20_features": [
+        {
+          "feature": "HospAdmTime",
+          "mean_abs_shap": 0.310743,
+          "group": "demographics",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Temp_max_6h",
+          "mean_abs_shap": 0.164152,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Resp_mean_24h",
+          "mean_abs_shap": 0.113315,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Temp_max_24h",
+          "mean_abs_shap": 0.099266,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "HR_max_6h",
+          "mean_abs_shap": 0.094076,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Unit1",
+          "mean_abs_shap": 0.089318,
+          "group": "demographics",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Resp_min_24h",
+          "mean_abs_shap": 0.069504,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "SBP_max_24h",
+          "mean_abs_shap": 0.065389,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "MAP_min_24h",
+          "mean_abs_shap": 0.062069,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "score_modified_shock_index",
+          "mean_abs_shap": 0.06174,
+          "group": "clinical_scores_vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Resp_mean_12h",
+          "mean_abs_shap": 0.047721,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "O2Sat_max_6h",
+          "mean_abs_shap": 0.046962,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "O2Sat_min_24h",
+          "mean_abs_shap": 0.043623,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "MAP_min_6h",
+          "mean_abs_shap": 0.042302,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "HR_max_24h",
+          "mean_abs_shap": 0.03948,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "HR_max_12h",
+          "mean_abs_shap": 0.035009,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "DBP_max_24h",
+          "mean_abs_shap": 0.033255,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Resp_mean_6h",
+          "mean_abs_shap": 0.032811,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Gender",
+          "mean_abs_shap": 0.031888,
+          "group": "demographics",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "O2Sat_mean_24h",
+          "mean_abs_shap": 0.030217,
+          "group": "vitals",
+          "is_missingness_feature": false
+        }
+      ],
+      "missingness_features_in_top20": [],
+      "clinical_note": "Missingness, measurement-count, and hours-since-measured features reflect clinician lab-ordering and bedside monitoring frequency (care-process signals) rather than direct physiology.",
+      "display_label": "Vitals-Only (Direct)"
+    },
+    "vitals_distilled": {
+      "model_explained": "vitals_distilled_xgboost",
+      "output_tag": "vitals_distilled",
+      "num_features": 144,
+      "sample_rows": 10000,
+      "sample_positives": 181,
+      "group_share_pct": {
+        "vitals": 73.69,
+        "labs": 0.0,
+        "clinical_scores_vitals": 4.76,
+        "clinical_scores_labs": 0.0,
+        "missingness_vitals": 0.7,
+        "missingness_labs": 0.0,
+        "demographics": 20.85,
+        "other": 0.0
+      },
+      "missingness_total_share_pct": 0.7,
+      "top20_features": [
+        {
+          "feature": "HospAdmTime",
+          "mean_abs_shap": 0.280096,
+          "group": "demographics",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Temp_max_6h",
+          "mean_abs_shap": 0.138496,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Resp_mean_24h",
+          "mean_abs_shap": 0.127824,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Temp_max_24h",
+          "mean_abs_shap": 0.110697,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "HR_max_6h",
+          "mean_abs_shap": 0.100704,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Unit1",
+          "mean_abs_shap": 0.089369,
+          "group": "demographics",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "score_modified_shock_index",
+          "mean_abs_shap": 0.067518,
+          "group": "clinical_scores_vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "SBP_max_24h",
+          "mean_abs_shap": 0.05961,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Resp_mean_12h",
+          "mean_abs_shap": 0.050595,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Resp_min_24h",
+          "mean_abs_shap": 0.050263,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "O2Sat_max_6h",
+          "mean_abs_shap": 0.04919,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "MAP_min_24h",
+          "mean_abs_shap": 0.047452,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Gender",
+          "mean_abs_shap": 0.042856,
+          "group": "demographics",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "O2Sat_min_24h",
+          "mean_abs_shap": 0.041651,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "MAP_min_6h",
+          "mean_abs_shap": 0.033368,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "DBP_max_24h",
+          "mean_abs_shap": 0.030408,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "SBP_min_6h",
+          "mean_abs_shap": 0.028972,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "DBP_min_24h",
+          "mean_abs_shap": 0.026723,
+          "group": "vitals",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "Unit2",
+          "mean_abs_shap": 0.02601,
+          "group": "demographics",
+          "is_missingness_feature": false
+        },
+        {
+          "feature": "SBP_std_6h",
+          "mean_abs_shap": 0.024823,
+          "group": "vitals",
+          "is_missingness_feature": false
+        }
+      ],
+      "missingness_features_in_top20": [],
+      "clinical_note": "Missingness, measurement-count, and hours-since-measured features reflect clinician lab-ordering and bedside monitoring frequency (care-process signals) rather than direct physiology.",
+      "display_label": "Vitals-Only (Distilled)"
+    }
+  }
+}
