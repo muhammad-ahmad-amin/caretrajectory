@@ -1,143 +1,122 @@
-# CareTrajectory — Clinical Deterioration & Sepsis Prediction
+# CareTrajectory — Early Sepsis Prediction (Classical ML)
 
-GPU-Accelerated, Non-Lookahead Clinical Trajectory Intelligence Platform for early detection of sepsis onset (PhysioNet 2019) and acute deterioration (MIMIC-IV Demo).
+Non-lookahead clinical trajectory machine learning pipeline for early detection of sepsis onset on the **PhysioNet/CinC Challenge 2019** ICU cohort (`40,336` patients: `training_setA` + `training_setB`).
 
----
-
-## 🎯 Deliverable 2: Baseline Models & Feature Engineering
-
-This repository contains the production-grade implementation of:
-1. **High-Throughput Feature Engineering (`src/features/`)**:
-   - Multi-horizon non-lookahead rolling statistics (Mean, Min, Max, Std) over **6h, 12h, and 24h** windows.
-   - Physiological velocity & acceleration (rate of change over **1h, 3h, and 6h**).
-   - Bedside clinical risk scores: **Shock Index (SI)**, **Modified Shock Index (MSI)**, **Age-SI**, **Pulse Pressure (PP)**, **Imputed MAP**, **BUN/Creatinine Ratio**, **PaO2/FiO2 (Horowitz Index)**, **SIRS**, and **qSOFA**.
-   - Missingness indicators and observation frequency counters (modeling Missingness-Not-At-Random clinical signals).
-   - Strict patient boundary preservation (zero data bleeding across patient stays).
-   - Memory optimization: Automatic downcasting of float channels to `float32`.
-
-2. **Baseline Training & Benchmarking Pipeline (`scripts/train_baseline.py`)**:
-   - **Patient-Level Group K-Fold / GroupShuffleSplit**: Guaranteed isolation of patient stays between train, validation, and test partitions (eliminating patient-identity leakage).
-   - **Severe Imbalance Defenses**: Dynamic calculation of `scale_pos_weight` for XGBoost and `class_weight='balanced'` for Logistic Regression.
-   - **Fast Gradient Boosting**: Histogram-based tree binning (`tree_method='hist'`) with early stopping on validation AUPRC.
-   - **Publication-Grade Reporting Suite (`reports/`)**: Automatically outputs 300 DPI multi-model ROC curves, Precision-Recall curves, Calibration reliability diagrams, Confusion matrices, and Top-25 Feature Importance rankings.
+Built strictly with **classical ML** (no neural networks / deep learning): custom NumPy implementations under `src/implementation/`, plus XGBoost, LightGBM, calibration, bedside alarm-policy rules, and SHAP explainability.
 
 ---
 
-## 📁 Repository Structure
+## Core Project Focus
 
-```
-caretrajectory/
+1. **From-Scratch ML Implementations (`src/implementation/`)** — clean, separate pure-NumPy files for `StandardScaler`, `LogisticRegression`, `confusion_matrix`, `accuracy_score`, `balanced_accuracy_score`, `precision_score`, `recall_score`, `f1_score`, `brier_score_loss`, `precision_recall_curve` / `average_precision_score`, and `roc_curve` / `roc_auc_score`.
+2. **Idea 1 — Low-Resource Vitals-Only Distillation (`scripts/train_distill.py`)** — compares Full (`Vitals + Labs`) XGBoost teacher vs. leak-free Vitals-Only Direct vs. Vitals-Only Distilled Student (`reg:logistic` soft targets).
+3. **Idea 3 — Calibration & False-Alarm Control (`scripts/evaluate_alarm_policy.py`)** — compares uncalibrated / Platt / Isotonic probabilities across `f1_optimal`, `max_utility`, and `recall_at_90_sens` thresholds, plus causal persistence (`k` hours) and cooldown (`c` hours) alarm rules measured by false alarms per non-septic patient-day and alert lead time.
+4. **Explainable AI & Error Analysis (`scripts/evaluate_explain.py`)** — SHAP `TreeExplainer` top-20 & beeswarm plots, feature-group attribution share (vitals vs. labs vs. clinical scores vs. missingness clues), comparative SHAP across distillation models, and 6-panel patient trajectories with top-3 plain-English SHAP reasons per alert.
+
+---
+
+## Folder Structure
+
+```text
+ML Project/
 ├── configs/
-│   └── base.yaml                 # Master configuration (windows, hyperparameters, metrics)
+│   └── base.yaml                    # Master config (windows, splits, models, eval)
+├── data/
+│   └── physionet_2019/              # Downloaded dataset (gitignored)
+│       ├── training_setA/           # 20,336 patient .psv files
+│       └── training_setB/           # 20,000 patient .psv files
 ├── src/
+│   ├── implementation/              # From-scratch NumPy ML helpers (one file per item)
+│   │   ├── standard_scaler.py
+│   │   ├── logistic_regression.py
+│   │   ├── confusion_matrix.py
+│   │   ├── accuracy.py
+│   │   ├── balanced_accuracy.py
+│   │   ├── precision.py
+│   │   ├── recall.py
+│   │   ├── f1.py
+│   │   ├── brier_score.py
+│   │   ├── precision_recall_curve.py
+│   │   ├── roc_curve.py
+│   │   └── __init__.py
 │   ├── features/
-│   │   ├── __init__.py           # Clean package exports
-│   │   ├── clinical_scores.py    # SI, MSI, SIRS, qSOFA, P/F ratio, imputed MAP
-│   │   └── temporal_features.py  # Non-lookahead rolling windows, deltas & missingness
+│   │   ├── clinical_scores.py       # SI, MSI, Age-SI, PP, imputed MAP, BUN/Cr, P/F, SIRS, qSOFA
+│   │   ├── temporal_features.py     # Causal rolling windows (6/12/24h), deltas (1/3/6h), missingness
+│   │   └── feature_groups.py        # Leak-free vitals-only filter & group labels for SHAP
 │   ├── evaluation/
-│   │   ├── __init__.py
-│   │   └── metrics.py            # AUROC, AUPRC, PhysioNet utility, publication 300 DPI plots
-│   ├── io/                       # Data loading and format parsers
-│   └── utils/                    # Common logging and configuration helpers
+│   │   └── metrics.py               # Official PhysioNet utility, thresholding, calibration, plots
+│   ├── io/
+│   │   └── physionet.py             # Parallel .psv discovery & reader
+│   └── utils/
+│       └── config.py                # YAML loader & defaults
 ├── scripts/
-│   └── train_baseline.py         # End-to-end reproducible baseline runner
+│   ├── train_baseline.py            # Chunked feature cache, patient splits, XGBoost & custom LR
+│   ├── train_tabular.py             # LightGBM, Optuna tuning, calibration, ensemble, 5-fold CV
+│   ├── train_distill.py             # Idea 1: Full vs. Vitals-Only Direct vs. Distilled Student
+│   ├── evaluate_alarm_policy.py     # Idea 3: Calibration x Threshold x Persistence/Cooldown
+│   ├── evaluate_explain.py          # Explainable AI: SHAP, group share, 6-panel error analysis
+│   ├── make_final_report.py         # Artifact-driven FINAL_REPORT.md & results_summary.json
+│   ├── profile_memory.py            # RAM profiler (in-memory vs. streaming)
+│   ├── simulate_colab.py            # Local Colab memory simulation helper
+│   └── build_colab_notebook.py      # Generator for caretrajectory_colab.ipynb
+├── notebooks/
+│   └── caretrajectory_colab.ipynb   # Colab tabular runner
 ├── tests/
-│   ├── __init__.py
-│   └── test_features.py          # Unit tests: zero-lookahead, patient isolation, scores
+│   ├── test_implementation.py       # Verifies src/implementation/ against scikit-learn
+│   ├── test_features.py             # Zero-lookahead, patient isolation, utility, RAM guards
+│   ├── test_paper_experiments.py    # Zero lab leakage, causal alarm policy, end-to-end Idea 1/3/XAI
+│   ├── test_part2.py                # LightGBM, Optuna, calibration, CV, SHAP, report tests
+│   └── test_notebook.py             # Notebook syntax, flags, and isolation tests
+├── models/                          # Saved model checkpoints (.joblib / .txt)
 ├── reports/
-│   ├── baseline_metrics.json     # Quantitative benchmark results
-│   ├── baseline_metrics.md       # Formatted Markdown report
-│   └── figures/                  # 300 DPI publication plots (ROC, PR, Calibration, Importances)
-├── models/                       # Serialized model checkpoints (.joblib)
-├── requirements.txt              # Production dependency specifications
-└── README.md
+│   ├── full/                        # In-hospital results (40,336 patients: Idea 1, Idea 3, SHAP)
+│   ├── cross_hospital/              # Set A -> Set B domain-shift & alarm-policy results
+│   └── final/                       # Consolidated FINAL_REPORT.md & results_summary.json
+└── requirements.txt                 # Python dependencies (classical ML only, no torch)
 ```
 
 ---
 
-## 🚀 Execution Guide for the Team
+## Quick Usage
 
-### 1. Environment Setup
-Activate the pre-configured virtual environment:
+### 1. Activate local environment
 ```powershell
-# Windows PowerShell
-.\venv\Scripts\Activate.ps1
-
-# Linux / macOS
-source venv/bin/activate
+.\.venv\Scripts\Activate.ps1
 ```
 
-### 2. Run Pipeline with Google Drive Dataset(s)
+### 2. Run test suite
+```powershell
+python -m unittest discover -s tests -v
+```
 
-#### A. Single Dataset / Folder
+### 3. Run full pipeline (recommended on Colab CPU/T4 for 12.7 GB RAM)
 ```bash
-python scripts/train_baseline.py --data_dir data/physionet_2019 --config configs/base.yaml
+# 1. Baseline (feature cache + splits.json + XGBoost + custom LR)
+python scripts/train_baseline.py \
+  --data_dir data/physionet_2019/training_setA data/physionet_2019/training_setB \
+  --processed_dir data_processed/full --reports_dir reports/full --models_dir models/full \
+  --chunk_size 500 --expected_counts training_setA=20336 training_setB=20000
+
+# 2. LightGBM baseline (optional)
+python scripts/train_tabular.py --mode lgbm \
+  --processed_features data_processed/full/engineered_features.parquet \
+  --splits_path reports/full/splits.json --reports_dir reports/full --models_dir models/full
+
+# 3. Idea 1: Vitals-Only Direct + Distilled Student
+python scripts/train_distill.py \
+  --processed_features data_processed/full/engineered_features.parquet \
+  --splits_path reports/full/splits.json --models_dir models/full --reports_dir reports/full
+
+# 4. Idea 3: Calibration, Utility Thresholds & False-Alarm Control
+python scripts/evaluate_alarm_policy.py --reports_dir reports/full
+
+# 5. Explainable AI: Comparative SHAP + 6-panel Error Analysis
+python scripts/evaluate_explain.py \
+  --parquet_path data_processed/full/engineered_features.parquet \
+  --splits_path reports/full/splits.json --models_dir models/full --reports_dir reports/full \
+  --compare_distill
+
+# 6. Summary report
+python scripts/make_final_report.py \
+  --full_reports_dir reports/full --cross_reports_dir reports/cross_hospital --output_dir reports/final
 ```
-
-#### B. Multiple Datasets / Multi-Hospital Folders (e.g. Set A and Set B)
-You can pass multiple directories simultaneously. The pipeline will automatically ingest both, attach hospital tags, and perform a patient-level split:
-```bash
-python scripts/train_baseline.py --data_dir data/training_setA data/training_setB --config configs/base.yaml
-```
-
-#### C. Cross-Hospital Domain Transfer Evaluation
-To train on Hospital A and test on Hospital B (zero-shot generalizability):
-```bash
-python scripts/train_baseline.py --data_dir data/training_setA data/training_setB --cross_hospital --config configs/base.yaml
-```
-
-#### D. Fast Verification on Real Data (Subset of Patients)
-If you want to test on a quick subset (e.g. 500 patient files) before running all 40,000 files:
-```bash
-python scripts/train_baseline.py --data_dir data/training_setA --max_files 500
-```
-
-### 3. Fault-Tolerant Checkpointing & Resume System
-
-CareTrajectory implements a **Two-Level Checkpoint Architecture** so long runs can be safely interrupted (`Ctrl+C` or battery/system shutdown) and resumed without losing work:
-
-1. **Incremental Batch Checkpoints (`data_processed/checkpoints/chunk_XXXX.parquet`)**:
-   - Patient files are processed in chunks (default 500 patients per chunk).
-   - Each completed chunk is immediately written to disk.
-   - If the script stops halfway (e.g., at patient 15,200 out of 40,000), running it again automatically detects finished chunks and **resumes from the exact point of interruption**.
-2. **Master Feature Cache (`data_processed/engineered_features.parquet`)**:
-   - Once all chunks finish, they are compiled into a master compressed Parquet cache.
-   - Subsequent training runs load this master cache in **under 2 seconds**, completely skipping raw file re-ingestion and feature extraction.
-3. **Forcing Full Recomputation**:
-   - If you modify feature logic and wish to recompute from scratch:
-     ```bash
-     python scripts/train_baseline.py --data_dir data/training_setA --force_recompute
-     ```
-
-### 4. Run Pipeline in Synthetic / Simulation Mode
-To run, benchmark, or verify the entire pipeline without downloading gigabytes of raw data:
-```bash
-python scripts/train_baseline.py --use_synthetic --n_patients 150
-```
-*This synthesizes 150 realistic ICU patient trajectories with clinical deterioration dynamics, runs the complete feature engineering pipeline, trains Logistic Regression and XGBoost, and generates all publication-grade figures in `reports/figures/`.*
-
-### 5. Running on Google Colab (T4 GPU)
-To run full-cohort benchmarks (40,336 patients) on Google Colab with GPU-accelerated XGBoost:
-1. Ensure your PhysioNet 2019 dataset is on Google Drive under `MyDrive/caretrajectory_dataset/archive/` (or `archive.zip`).
-2. Open [notebooks/caretrajectory_colab.ipynb](notebooks/caretrajectory_colab.ipynb) in Google Colab and switch runtime to **T4 GPU** (`Runtime -> Change runtime type -> T4 GPU`).
-3. If the repository is private, add your GitHub PAT as `GITHUB_TOKEN` in Colab Secrets.
-4. Run the cells in order: the notebook mounts Drive, verifies GPU/disk/RAM, clones the repo, installs `requirements.txt`, runs unit tests (stopping on failure), copies & flattens PhysioNet 2019 onto fast local `/content` disk, restores any prior checkpoints from Drive, executes the 200-file trial, full Set A+B (`--xgb_device cuda`), and `--cross_hospital` runs, and syncs artifacts back to `MyDrive/caretrajectory_outputs`.
-
-### 6. Run Automated Test Suite
-To verify zero lookahead leakage, patient boundary isolation, and clinical calculations:
-```bash
-python -m unittest tests/test_features.py
-```
-
----
-
-## 📊 Evaluation & Artifacts
-
-All evaluation outputs are saved to `reports/`:
-- `reports/baseline_metrics.json`: Full benchmark dictionary (AUROC, AUPRC, F1, Sensitivity, Specificity, Brier score, PhysioNet Utility).
-- `reports/baseline_metrics.md`: Ready-to-copy Markdown table for course reports and papers.
-- `reports/figures/roc_curves.png`: Multi-model ROC comparison.
-- `reports/figures/precision_recall_curves.png`: Precision-Recall curves with prevalence baseline.
-- `reports/figures/calibration_curves.png`: Reliability diagram assessing probability calibration.
-- `reports/figures/confusion_matrices.png`: Formatted side-by-side confusion heatmaps.
-- `reports/figures/feature_importance.png`: Top-25 physiological predictors from gradient boosting.
