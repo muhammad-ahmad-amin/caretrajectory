@@ -1,0 +1,18 @@
+{
+  "septic_patients": 441,
+  "septic_alerted": 397,
+  "septic_missed": 44,
+  "pct_septic_alerted": 90.02,
+  "median_lead_hours_before_t_sepsis": 30.0,
+  "iqr_lead_hours": 67.0,
+  "q25_lead_hours": 9.0,
+  "q75_lead_hours": 76.0,
+  "pct_alerted_ge_6h_early": 78.23,
+  "non_septic_patients": 5612,
+  "non_septic_hours": 207047,
+  "non_septic_false_alarms": 33038,
+  "false_alarms_per_non_septic_patient_day": 3.83,
+  "model_slug": "lightgbm",
+  "threshold": 0.49,
+  "threshold_source": "val:max_utility"
+}

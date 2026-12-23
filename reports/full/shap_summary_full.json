@@ -1,0 +1,145 @@
+{
+  "model_explained": "xgboost_baseline",
+  "output_tag": "full",
+  "num_features": 533,
+  "sample_rows": 10000,
+  "sample_positives": 181,
+  "group_share_pct": {
+    "vitals": 28.73,
+    "labs": 41.72,
+    "clinical_scores_vitals": 1.59,
+    "clinical_scores_labs": 0.4,
+    "missingness_vitals": 0.4,
+    "missingness_labs": 19.12,
+    "demographics": 8.04,
+    "other": 0.0
+  },
+  "missingness_total_share_pct": 19.52,
+  "top20_features": [
+    {
+      "feature": "FiO2_meas_count_6h",
+      "mean_abs_shap": 0.341276,
+      "group": "missingness_labs",
+      "is_missingness_feature": true
+    },
+    {
+      "feature": "Lactate_hours_since_last_meas",
+      "mean_abs_shap": 0.303115,
+      "group": "missingness_labs",
+      "is_missingness_feature": true
+    },
+    {
+      "feature": "HospAdmTime",
+      "mean_abs_shap": 0.180266,
+      "group": "demographics",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Temp_max_6h",
+      "mean_abs_shap": 0.139317,
+      "group": "vitals",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Unit1",
+      "mean_abs_shap": 0.091918,
+      "group": "demographics",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Lactate_min_24h",
+      "mean_abs_shap": 0.0909,
+      "group": "labs",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Resp_mean_24h",
+      "mean_abs_shap": 0.080337,
+      "group": "vitals",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "WBC_max_24h",
+      "mean_abs_shap": 0.070614,
+      "group": "labs",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "HR_max_6h",
+      "mean_abs_shap": 0.063833,
+      "group": "vitals",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "BUN_max_6h",
+      "mean_abs_shap": 0.056787,
+      "group": "labs",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Calcium_max_24h",
+      "mean_abs_shap": 0.052064,
+      "group": "labs",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Resp_min_24h",
+      "mean_abs_shap": 0.04667,
+      "group": "vitals",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Lactate_max_12h",
+      "mean_abs_shap": 0.043026,
+      "group": "labs",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "AST_min_24h",
+      "mean_abs_shap": 0.042735,
+      "group": "labs",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Hgb_max_24h",
+      "mean_abs_shap": 0.04132,
+      "group": "labs",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Alkalinephos_max_12h",
+      "mean_abs_shap": 0.038056,
+      "group": "labs",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Potassium_mean_24h",
+      "mean_abs_shap": 0.037173,
+      "group": "labs",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "SBP_max_24h",
+      "mean_abs_shap": 0.036787,
+      "group": "vitals",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "Temp_max_24h",
+      "mean_abs_shap": 0.036213,
+      "group": "vitals",
+      "is_missingness_feature": false
+    },
+    {
+      "feature": "DBP_min_24h",
+      "mean_abs_shap": 0.035747,
+      "group": "vitals",
+      "is_missingness_feature": false
+    }
+  ],
+  "missingness_features_in_top20": [
+    "FiO2_meas_count_6h",
+    "Lactate_hours_since_last_meas"
+  ],
+  "clinical_note": "Missingness, measurement-count, and hours-since-measured features reflect clinician lab-ordering and bedside monitoring frequency (care-process signals) rather than direct physiology."
+}

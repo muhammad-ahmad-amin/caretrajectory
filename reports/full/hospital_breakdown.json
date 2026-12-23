@@ -1,0 +1,52 @@
+{
+  "model_slug": "lightgbm",
+  "threshold": 0.49,
+  "hospitals": {
+    "training_setA": {
+      "model_name": "lightgbm_training_setA",
+      "test_rows": 120361,
+      "test_positives": 2577,
+      "prevalence": 0.0214,
+      "AUROC": 0.8029,
+      "AUPRC": 0.1004,
+      "threshold": 0.49,
+      "threshold_source": "val:max_utility",
+      "Accuracy": 0.7367,
+      "Balanced_Accuracy": 0.7264,
+      "Sensitivity_Recall": 0.7156,
+      "Specificity": 0.7371,
+      "Precision_PPV": 0.0562,
+      "F1_Score": 0.1042,
+      "Brier_Score": 0.1581,
+      "PhysioNet_Utility": 0.3811,
+      "Approx_Row_Utility": -0.1696,
+      "TP": 1844,
+      "FP": 30960,
+      "TN": 86824,
+      "FN": 733
+    },
+    "training_setB": {
+      "model_name": "lightgbm_training_setB",
+      "test_rows": 112359,
+      "test_positives": 1644,
+      "prevalence": 0.0146,
+      "AUROC": 0.8504,
+      "AUPRC": 0.1139,
+      "threshold": 0.49,
+      "threshold_source": "val:max_utility",
+      "Accuracy": 0.8633,
+      "Balanced_Accuracy": 0.7458,
+      "Sensitivity_Recall": 0.6247,
+      "Specificity": 0.8668,
+      "Precision_PPV": 0.0651,
+      "F1_Score": 0.1179,
+      "Brier_Score": 0.092,
+      "PhysioNet_Utility": 0.3623,
+      "Approx_Row_Utility": -0.199,
+      "TP": 1027,
+      "FP": 14744,
+      "TN": 95971,
+      "FN": 617
+    }
+  }
+}

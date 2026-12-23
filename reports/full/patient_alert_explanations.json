@@ -1,0 +1,68 @@
+[
+  {
+    "category": "Timely Alert #1",
+    "patient_id": "training_setA_p000028",
+    "explained_ICULOS": 2.0,
+    "event_type": "first_alert",
+    "top_shap_reasons": [
+      "Lactate last seen 0h ago (UP +0.36)",
+      "FiO2_meas_count_6h=0 (DOWN -0.23)",
+      "Resp_mean_24h=32.00 (UP +0.19)"
+    ]
+  },
+  {
+    "category": "Timely Alert #2",
+    "patient_id": "training_setA_p000078",
+    "explained_ICULOS": 2.0,
+    "event_type": "first_alert",
+    "top_shap_reasons": [
+      "FiO2_meas_count_6h=1 (UP +0.34)",
+      "Lactate last seen 2h ago (UP +0.23)",
+      "Unit1=1.00 (UP +0.14)"
+    ]
+  },
+  {
+    "category": "Timely Alert #3",
+    "patient_id": "training_setA_p000403",
+    "explained_ICULOS": 2.0,
+    "event_type": "first_alert",
+    "top_shap_reasons": [
+      "Lactate last seen 2h ago (UP +0.27)",
+      "HospAdmTime=-354.57 (UP +0.22)",
+      "Resp_mean_24h=33.00 (UP +0.21)"
+    ]
+  },
+  {
+    "category": "Late Alert",
+    "patient_id": "training_setA_p002559",
+    "explained_ICULOS": 6.0,
+    "event_type": "first_alert",
+    "top_shap_reasons": [
+      "Lactate last seen 6h ago (UP +0.29)",
+      "FiO2_meas_count_6h=0 (DOWN -0.23)",
+      "Resp_mean_24h=12.60 (DOWN -0.12)"
+    ]
+  },
+  {
+    "category": "Missed Sepsis",
+    "patient_id": "training_setA_p003698",
+    "explained_ICULOS": 1.0,
+    "event_type": "peak_risk",
+    "top_shap_reasons": [
+      "HospAdmTime=-288.97 (UP +0.39)",
+      "Lactate last seen 1h ago (UP +0.28)",
+      "FiO2_meas_count_6h=0 (DOWN -0.26)"
+    ]
+  },
+  {
+    "category": "False Alarm (Non-Septic)",
+    "patient_id": "training_setA_p000001",
+    "explained_ICULOS": 45.0,
+    "event_type": "first_alert",
+    "top_shap_reasons": [
+      "FiO2_meas_count_6h=1 (UP +0.49)",
+      "WBC_delta_6h=9.00 (UP +0.27)",
+      "HR_max_6h=117.00 (UP +0.13)"
+    ]
+  }
+]
